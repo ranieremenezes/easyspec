@@ -84,6 +84,14 @@ The instructions on how to use `easyspec` can be found in the GitHub directory [
 * [spectroscopy\_tracing\_easyspec](https://github.com/ranieremenezes/easyspec/blob/main/tutorial/spectroscopy_tracing_easyspec.ipynb): here we will show you how to extract your spectra and calibrate them in wavelength and flux.
 * [spectral\_analysis\_easyspec](https://github.com/ranieremenezes/easyspec/blob/main/tutorial/spectral_analysis_easyspec.ipynb): finally, we show you how to fit a model to each line of your spectrum with an MCMC approach and recover physical quantities such as redshift, dispersion velocity, FWHM, line flux and many more.
 
+### Spectroscopy video tutorials (YouTube)
+
+The main spectroscopy tutorials are also available as videos on the easyastro YouTube channel:
+
+* [Long-slit spectroscopy with easyspec – Part 1: image reduction (bias, flats, cosmic rays)](https://www.youtube.com/watch?v=fBwdlYzOrjQ)
+* [Long-slit spectroscopy with easyspec – Part 2: extraction, wavelength and flux calibration](https://www.youtube.com/watch?v=5ZysXbwe5gk)
+* [Long-slit spectroscopy with easyspec – Part 3: spectral analysis](https://www.youtube.com/watch?v=Y7_tEpiAUqw)
+
 ### Photometry tutorials
 
 * [tutorial\_imaging](https://github.com/ranieremenezes/easyspec/blob/main/tutorial/tutorial_imaging.ipynb): from the raw VLT/FORS1 images of the Crab Nebula to a color image, made to taste with the many options of `generate_colored_image()`, and to a second color image where the stars were removed, leaving only the nebula.
