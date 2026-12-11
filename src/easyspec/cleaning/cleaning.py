@@ -615,13 +615,31 @@ class cleaning:
                     plt.title('Master '+Type+' - Method: '+method)
                 ax = plt.gca()
                 if Type == "bias":
-                    vmax = np.median(self._log_display(master))
-                    im = ax.imshow(self._log_display(master), origin='lower', cmap='gray', vmax=vmax)
+                    # Linear scale: after the overscan subtraction a bias can be ~0 (or negative), where a log scale shows nothing.
+                    # Limits from the 1st and 99th percentiles, ignoring pixels without data (NaN, e.g. CCD gaps).
+                    low, high = self._robust_limits(master, method="percentile")
+                    im = ax.imshow(master, origin='lower', cmap='gray', vmin=low, vmax=high)
+                    colorbar_label = "Counts"
+                elif Type == "flat" and self._nearly_uniform(master):
+                    # Imaging flats (nearly uniform illumination): linear scale, divided by the level of the illuminated pixels, with limits
+                    # of +-3 robust standard deviations around 1, so that the variations of a few per cent (dust donuts, differences between
+                    # CCDs) stay visible, instead of being squeezed by the unilluminated pixels and by the vignetted edges. Spectroscopic
+                    # flats (the lamp spectrum spans a large range of counts) keep the log scale.
+                    illuminated = self._illuminated_pixels(master)
+                    level = np.nanmedian(master[illuminated]) if np.any(illuminated) else np.nan
+                    if np.isfinite(level) and level > 0:
+                        low, high = self._robust_limits(master/level, region=illuminated)
+                        im = ax.imshow(master/level, origin='lower', cmap='gray', vmin=low, vmax=high)
+                        colorbar_label = f"Counts / {level:.4g} (median of the illuminated pixels)"
+                    else:
+                        im = ax.imshow(self._log_display(master), origin='lower', cmap='gray')
+                        colorbar_label = "Counts in log scale"
                 else:
                     im = ax.imshow(self._log_display(master), origin='lower', cmap='gray')
+                    colorbar_label = "Counts in log scale"
                 divider = make_axes_locatable(ax)
                 cax = divider.append_axes("right", size="2%", pad=0.08)
-                plt.colorbar(im, cax=cax,label="Counts in log scale")
+                plt.colorbar(im, cax=cax,label=colorbar_label)
  
             if n == (len(data_splitter[:-1]) - 1):
                 plt.show()
@@ -1240,11 +1258,17 @@ class cleaning:
         if plots and method == "imaging":
             # Imaging flats: the normalized flat itself and the distribution of its values (no profile to show)
             figure, axes = plt.subplots(1, 2, figsize=(14, 5.5), gridspec_kw={"width_ratios": [1.2, 1]})
-            vmin, vmax = np.percentile(normalized_master_flat[good], [0.5, 99.5]) if np.any(good) else (None, None)
+            # Image: +-3 robust standard deviations around the median, so that the dust donuts and the steps between CCDs are visible
+            # (the vignetted edges are then shown in black). Histogram: all the values, from the 0.5th to the 99.5th percentile.
+            vmin, vmax = self._robust_limits(normalized_master_flat, region=good)
             im = axes[0].imshow(normalized_master_flat, origin='lower', cmap='gray', vmin=vmin, vmax=vmax)
             plt.colorbar(im, ax=axes[0], fraction=0.046, pad=0.04, label="Normalized counts")
             axes[0].set_title("Normalized master flat (imaging)")
-            axes[1].hist(normalized_master_flat[good].ravel(), bins=200, range=(vmin, vmax), color="C0")
+            hist_min, hist_max = np.percentile(normalized_master_flat[good], [0.5, 99.5]) if np.any(good) else (None, None)
+            axes[1].hist(normalized_master_flat[good].ravel(), bins=200, range=(hist_min, hist_max), color="C0")
+            if vmin is not None:
+                for limit in (vmin, vmax):
+                    axes[1].axvline(limit, color="0.4", ls="--", lw=1)
             axes[1].set_xlabel("Normalized counts")
             axes[1].set_ylabel("Pixels")
             axes[1].set_title("Distribution of the normalized flat")
@@ -1323,7 +1347,7 @@ class cleaning:
             plt.figure(figsize=(12,12*aspect_ratio))
             ax = plt.gca()
             plt.title('Normalized Master Flat')
-            vmin, vmax = np.percentile(normalized_master_flat[good], [0.5, 99.5]) if np.any(good) else (None, None)
+            vmin, vmax = self._robust_limits(normalized_master_flat, region=good)
             im = ax.imshow(normalized_master_flat, origin='lower', cmap='gray', vmin=vmin, vmax=vmax)
             divider = make_axes_locatable(ax)
             cax = divider.append_axes("right", size="2%", pad=0.08)
@@ -1956,6 +1980,59 @@ class cleaning:
                                         units="electron" if file_name in in_electrons else None)
 
     @staticmethod
+    def _illuminated_pixels(image_data):
+        """Pixels with data and at least half of the level of the brightest part of the image (95th percentile), e.g. of a flat."""
+        image_data = np.asarray(image_data, dtype=float)
+        finite = np.isfinite(image_data)
+        if not np.any(finite):
+            return finite
+        reference = np.percentile(image_data[finite], 95)
+        return finite & (image_data > 0.5*reference) if reference > 0 else finite
+
+    @staticmethod
+    def _nearly_uniform(image_data, max_ratio=2.0):
+        """
+        True if the illuminated part of an image is nearly uniform (as an imaging flat): among the pixels above 5% of the 95th percentile,
+        the 95th percentile is less than max_ratio times the 5th percentile. A spectroscopic flat, with the spectrum of the lamp, is not.
+        """
+        image_data = np.asarray(image_data, dtype=float)
+        finite = image_data[np.isfinite(image_data)]
+        if finite.size == 0:
+            return False
+        top = np.percentile(finite, 95)
+        if not top > 0:
+            return False
+        lit = finite[finite > 0.05*top]
+        low, high = np.percentile(lit, [5, 95])
+        return bool(low > 0 and high < max_ratio*low)
+
+    @staticmethod
+    def _robust_limits(image_data, region=None, method="sigma", n_sigma=3.0, percentiles=(1, 99)):
+        """
+        Display limits (vmin, vmax) of an image, for plotting only, ignoring pixels without data (NaN). method="sigma": the median plus and
+        minus n_sigma robust standard deviations (normalized median absolute deviation) of the pixels in 'region' (default: all), insensitive
+        to the tails of the distribution (e.g. vignetted edges of a flat); method="percentile": the given percentiles. (None, None) if there
+        are no valid pixels.
+        """
+        image_data = np.asarray(image_data, dtype=float)
+        selected = np.isfinite(image_data) if region is None else (np.isfinite(image_data) & np.asarray(region, dtype=bool))
+        values = image_data[selected]
+        if values.size == 0:
+            return None, None
+        if method == "percentile":
+            low, high = np.percentile(values, percentiles)
+        else:
+            median = np.median(values)
+            scatter = 1.4826*np.median(np.abs(values - median))
+            if not scatter > 0:
+                low, high = np.percentile(values, percentiles)
+            else:
+                low, high = median - n_sigma*scatter, median + n_sigma*scatter
+        if not high > low:
+            low, high = low - 0.5, high + 0.5
+        return float(low), float(high)
+
+    @staticmethod
     def _log_display(image_data):
 
         """
@@ -2392,7 +2469,7 @@ class cleaning:
     
     def generate_colored_image(self, images, colors=None, reference=0, alignment_method="auto", allow_rotation=True, allow_scale=False,
                                interpolation_order=1, fwhm=4.0, remove_saturated_pixels=False, remove_stars=False, saturation_level=None,
-                               band_scaling="exposure", exposure_times=None, zero_points=None, white_percentile=99.99, black_level=0.0,
+                               remove_bad_columns=True, band_scaling="exposure", exposure_times=None, zero_points=None, white_percentile=99.99, black_level=0.0,
                                band_weights=None, smoothing_sigma=0.0, stretch="log", stretch_strength=None, color_mode="channels",
                                gamma=1.0, color_saturation=1.0, contrast=1.0, brightness=1.0, region=None, flip_x=False, flip_y=False,
                                plot_diagnostic=False, plot_result=True, title="auto", figure_size=None, show_axes=True,
@@ -2437,18 +2514,33 @@ class cleaning:
         fwhm: float
             Approximate FWHM of the stars in pixels, for the alignment.
         remove_saturated_pixels: bool
-            If True, the bleeding trails of the saturated stars (the vertical or horizontal lines where the charge overflows along the
-            CCD) are removed from each image: the round core of the star is kept and the trail is replaced by the profile of the star
-            around it. Cosmetic only.
+            If True, the saturated stars are repaired: their flat (or empty, NaN) cores and their bleeding trails (the vertical or
+            horizontal lines where the charge overflows along the CCD) are replaced by a model of the star, a circular Moffat profile with
+            the FWHM of the unsaturated stars of the same band, whose amplitude, shape (beta) and centre are fitted to the unsaturated
+            wings of the star, in each band. The rest of the image under the trails (sky, other stars) is interpolated between the pixels on
+            both sides of the trail, and noise is added. The same pixels are replaced in all bands (the union of the saturated regions of
+            all bands, after the alignment), so that the stars keep consistent colors. These pixels stay flagged as saturated: they are
+            returned in result["saturated_pixels"], they do not set the white point of the image, and with remove_stars=True they are
+            treated as saturated pixels by the PSF photometry. Cosmetic only: the models are extrapolations.
         remove_stars: bool
             If True, the stars are removed before the composite, to show the diffuse light (a galaxy or nebula behind foreground stars):
             each image is fitted with an empirical PSF by easyspec.photometry.psf_photometry(), and the models of the stars found in
             ALL the bands given here are subtracted (sources found in some bands only, e.g. knots of a nebula that shine in emission
             lines, are kept); saturated stars and the residuals of the brightest cores are replaced by the surrounding light plus noise.
-            It takes some minutes per image in crowded fields. The extended halos of the brightest stars are not removed.
-        saturation_level: float or None
-            Saturation level of the images, in their units (e.g. electrons), used by remove_saturated_pixels and remove_stars. Default:
-            from the SATURATE keyword if present, otherwise found in the data (the value where the saturated pixels pile up).
+            It takes some minutes per image in crowded fields. The extended halos of the brightest stars are not removed. With
+            remove_saturated_pixels=True, the trails of the removed saturated stars are filled in the same way, and the saturated stars
+            that are kept (not found in all bands) keep their repaired models.
+        saturation_level: float, list or None
+            Saturation level of the images, in their units (e.g. electrons), used by remove_saturated_pixels and remove_stars (one value
+            for all images, or one per image). Default: from the SATURATE keyword if present, otherwise found in the data (the value where
+            the saturated pixels pile up or, if the reduction set the saturated pixels to NaN, the brightest pixels around them). Groups of
+            NaN pixels surrounded by bright pixels are always treated as saturated.
+        remove_bad_columns: bool
+            If True (default), bad columns and rows of the CCD (e.g. charge traps, which make a column much darker or brighter than its
+            neighbours in a way that the flat field cannot correct) are found in each image (their median differs from that of the
+            neighbouring columns by more than 10 times the scatter of these differences and more than the noise of one pixel, on the
+            whole column or on blocks of 256 rows) and replaced, row by row, by an interpolation between the good pixels on both sides,
+            plus noise. They are returned in result["bad_columns"]. Cosmetic only.
         band_scaling: string
             "exposure" (default): each band is divided by its exposure time and all bands share the same white point, so the colors show
             the real ratios of the count rates (or of the fluxes, if zero_points are given). "separate": each band is normalized on its
@@ -2518,8 +2610,11 @@ class cleaning:
         result: dict
             "rgb": the final colored image (rows x columns x 3, values between 0 and 1); "bands": the aligned and cut images (linear, in the
             units of the input, trails and stars removed if requested); "crop_box": (x1, x2, y1, y2) in the pixels of the reference image;
-            "transforms": the alignment of each image (see align()); "file": the saved file (or None); plus "names", "colors", "header",
-            "exposure_times", "remove_saturated_pixels" and "remove_stars", used when the result is passed back as "images".
+            "transforms": the alignment of each image (see align()); "file": the saved file (or None); "saturated_pixels": mask (same
+            shape as the bands) of the pixels of saturated stars replaced by their models (union of all bands), or None if
+            remove_saturated_pixels=False; "bad_columns": mask of the pixels of bad columns and rows replaced in at least one band (or
+            None); "saturation_levels": the saturation level of each image (None if not found or not needed); plus "names", "colors",
+            "header", "exposure_times", "remove_saturated_pixels" and "remove_stars", used when the result is passed back as "images".
         """
 
         if band_scaling not in color_composite.VALID_BAND_SCALINGS:
@@ -2541,6 +2636,8 @@ class cleaning:
                     print(f"{option} is ignored when a previous result is given: call generate_colored_image() with the image files.")
             removed_trails, removed_stars = previous.get("remove_saturated_pixels", False), previous.get("remove_stars", False)
             bands = [np.asarray(band, dtype=float) for band in previous["bands"]]
+            saturated_union, bad_union = previous.get("saturated_pixels"), previous.get("bad_columns")
+            levels = previous.get("saturation_levels", [None]*len(bands))
             valid = np.all([np.isfinite(band) for band in bands], axis=0)
             first_call, box = False, (slice(None), slice(None))
         else:
@@ -2563,36 +2660,92 @@ class cleaning:
             if band_scaling == "exposure" and verbose:
                 print("Exposure times: " + ", ".join(f"{label} = {time:g} s" for label, time in zip(labels, exposure_times)))
 
-            # Bleeding trails of the saturated stars, removed on the original images (they depend on the CCD columns)
-            if remove_saturated_pixels:
-                for index, band_header in enumerate(headers):
-                    level = saturation_level if saturation_level is not None else color_composite.estimate_saturation_level(data[index],
-                                                                                                                                band_header)
-                    if level is None:
+            # Saturated pixels and bad columns, found on the original images (they depend on the CCD columns). The bad columns are repaired
+            # here; the saturated stars are repaired after the alignment, with the same pixels replaced in all bands.
+            levels, saturated, replace, bad_lines = [None]*len(data), [None]*len(data), [None]*len(data), [None]*len(data)
+            given_levels = color_composite.per_band(saturation_level, len(data), "saturation_level")
+            for index, band_header in enumerate(headers):
+                if remove_saturated_pixels or remove_stars:
+                    levels[index] = given_levels[index] if given_levels[index] is not None else \
+                        color_composite.estimate_saturation_level(data[index], band_header)
+                background, background_rms = color_composite.sky_statistics(data[index])
+                saturated[index] = color_composite.saturated_pixel_mask(data[index], levels[index], background, background_rms)
+                if remove_bad_columns:
+                    bad_lines[index], bad_columns, bad_rows = color_composite.find_bad_lines(data[index], saturated[index])
+                    if bad_columns or bad_rows:
+                        data[index] = color_composite.fill_bad_lines(data[index], bad_lines[index], bad_columns, bad_rows, seed=index)
+                    if verbose:
+                        found = [f"{len(lines)} bad {name} ({color_composite.format_ranges(lines)})"
+                                 for lines, name in ((bad_columns, "columns"), (bad_rows, "rows")) if lines]
+                        print(f"{labels[index]}: " + ("; ".join(found) + " replaced" if found else "no bad columns found"))
+                if remove_saturated_pixels:
+                    if not np.any(saturated[index]):
                         if verbose:
                             print(f"{labels[index]}: no saturated pixels found")
                         continue
-                    data[index], trails = color_composite.remove_saturation_trails(data[index], level)
+                    replace[index] = color_composite.saturation_replacement_mask(data[index], saturated[index], levels[index], background,
+                                                                                 background_rms)
                     if verbose:
-                        print(f"{labels[index]}: saturation level {level:.6g}; {np.count_nonzero(trails)} pixels of saturation trails replaced")
+                        level_text = f"saturation level {levels[index]:.6g}" if levels[index] is not None else "saturated pixels set to NaN"
+                        print(f"{labels[index]}: {level_text}; {np.count_nonzero(saturated[index])} saturated pixels, "
+                              f"{np.count_nonzero(replace[index])} pixels of saturated stars and trails to replace")
             removed_trails = remove_saturated_pixels
 
             # Alignment onto the reference image, without cutting yet (pixels without data become NaN)
             reference_name = names[reference]
             order = [reference_name] + [name for name in names if name != reference_name]
             group = {"colored image": order}
-            aligned, transforms, _ = alignment.align_images(dict(zip(names, data)), group, method=alignment_method, reference=0,
+            to_align = data
+            if remove_saturated_pixels:
+                # the alignment is done without the saturated stars and their trails (set to the sky level): their flat or empty (NaN)
+                # cores make the positions of the stars unreliable. They are replaced by their models after the alignment.
+                to_align = [color_composite.image_for_alignment(array, replace_mask) for array, replace_mask in zip(data, replace)]
+            aligned, transforms, _ = alignment.align_images(dict(zip(names, to_align)), group, method=alignment_method, reference=0,
                                                             allow_rotation=allow_rotation, allow_scale=allow_scale, subpixel=True,
                                                             interpolation_order=interpolation_order, crop=False, fill_value=np.nan,
                                                             fwhm=fwhm, plot=False, verbose=verbose)
             bands = [aligned[name] for name in names]
 
+            def to_reference(masks):
+                # union of the masks of all bands, moved onto the reference image
+                union = np.zeros(data[0].shape, dtype=bool)
+                for name, mask in zip(names, masks):
+                    if mask is not None and np.any(mask):
+                        record = transforms[name]
+                        union |= alignment.warp(mask.astype(float), record["matrix"], record["offset"], mask.shape, order=1, cval=0.0) > 0.1
+                return union
+
+            bad_union = to_reference(bad_lines) if remove_bad_columns else None
+            saturated_union = None
+            if remove_saturated_pixels:
+                saturated_union = to_reference(replace)
+                if np.any(saturated_union):
+                    core_union = to_reference(saturated) & saturated_union
+                    shapes = [color_composite.measure_star_shape(band, saturated_union, level, fwhm_guess=fwhm)
+                              for band, level in zip(bands, levels)]
+                    bands, _ = color_composite.replace_saturated_stars(bands, saturated_union, core_union, [shape[0] for shape in shapes],
+                                                                       [shape[1] for shape in shapes])
+                    if verbose:
+                        print("Saturated stars replaced by Moffat models in all bands (" + ", ".join(
+                              f"{label}: FWHM {shape[0]:.2f} px, beta {shape[1]:.2f}" for label, shape in zip(labels, shapes))
+                              + f"); {np.count_nonzero(saturated_union)} pixels replaced")
+
             # Stars removed on the original images (no resampling), then moved with the same transformations. Only the stars found in
             # all bands are removed: knots of a nebula or galaxy found as "stars" in some bands only (e.g. in emission lines) are kept.
             if remove_stars:
-                fits_of_bands = [color_composite.fit_stars_with_psf(name, array, variance, mask, band_header, saturation_level=saturation_level,
+                # the PSF fits use the images before the replacement of the saturated stars (the photometry flags them as saturated and
+                # fits them with their wings); the repaired bad columns are bad pixels for the fits (bit 4)
+                fit_data, fit_masks = data, []
+                for index, (array, mask) in enumerate(zip(data, masks)):
+                    fit_mask = mask
+                    if bad_lines[index] is not None and np.any(bad_lines[index]):
+                        fit_mask = np.zeros(array.shape, dtype=np.uint8) if mask is None else np.asarray(mask, dtype=np.uint8).copy()
+                        fit_mask[bad_lines[index]] |= np.uint8(4)
+                    fit_masks.append(fit_mask)
+                fits_of_bands = [color_composite.fit_stars_with_psf(name, array, variance, mask, band_header, saturation_level=level,
                                                                     verbose=verbose)
-                                 for name, array, variance, mask, band_header in zip(names, data, variances, masks, headers)]
+                                 for name, array, variance, mask, band_header, level in zip(names, fit_data, variances, fit_masks, headers,
+                                                                                             levels)]
                 # positions of the stars in the pixels of the reference image (p_ref = matrix @ p + offset), matched between the bands
                 positions = []
                 for name, band_fit in zip(names, fits_of_bands):
@@ -2606,7 +2759,7 @@ class cleaning:
                     print(f"Stars found in each band ({found}); {len(selections[0])} found in all {len(names)} bands (within "
                           f"{match_radius:.1f} pixels) are removed, the others are kept")
                 star_free, unreliable, fwhm_values = [], np.zeros(data[0].shape, dtype=bool), []
-                for name, array, band_fit, selected in zip(names, data, fits_of_bands, selections):
+                for name, array, band_fit, selected in zip(names, fit_data, fits_of_bands, selections):
                     residual, bad = color_composite.subtract_stars(array, band_fit, selected)
                     record = transforms[name]
                     warped = alignment.warp(residual, record["matrix"], record["offset"], array.shape, order=interpolation_order,
@@ -2616,8 +2769,23 @@ class cleaning:
                     unreliable |= alignment.warp(bad.astype(float), record["matrix"], record["offset"], array.shape, order=1,
                                                  cval=0.0) > 0.1
                     fwhm_values.append(band_fit["fwhm"])
+                kept = None
+                if saturated_union is not None and np.any(saturated_union):
+                    # saturated stars (with their trails): removed with the removed stars they belong to; the others are kept, as
+                    # repaired by remove_saturated_pixels
+                    groups, _ = ndimage.label(saturated_union)
+                    removed_groups = np.unique(groups[unreliable & saturated_union])
+                    removed_saturated = np.isin(groups, removed_groups[removed_groups > 0])
+                    unreliable |= removed_saturated
+                    kept = saturated_union & ~removed_saturated
                 # the same pixels are interpolated in all bands, so that the filled patches keep consistent colors
-                bands = color_composite.fill_unreliable_pixels(star_free, unreliable, smoothing_sigma=max(2*max(fwhm_values), 3.0))
+                inside = np.all([np.isfinite(aligned[name]) for name in names], axis=0)      # pixels with data in all bands
+                repaired = bands
+                bands = color_composite.fill_unreliable_pixels(star_free, unreliable, smoothing_sigma=max(2*max(fwhm_values), 3.0),
+                                                               inside=inside)
+                if kept is not None:
+                    for band, repaired_band in zip(bands, repaired):
+                        band[kept] = repaired_band[kept]
             removed_stars = remove_stars
 
             # Region with data in all bands, and the largest box inside it
@@ -2642,6 +2810,8 @@ class cleaning:
         # Scaling of the bands (on the common region), color mixing, stretch and cosmetic adjustments
         inside_box = np.zeros(valid.shape, dtype=bool)
         inside_box[box] = True
+        if saturated_union is not None and np.count_nonzero(valid & inside_box & ~saturated_union) > 0.1*np.count_nonzero(valid & inside_box):
+            inside_box &= ~saturated_union                                # the models of the saturated stars do not set the white point
         smoothed = [color_composite.smooth_band(band, sigma) for band, sigma in zip(bands, smoothing)]
         if band_scaling == "exposure":
             if np.ndim(white_percentile) != 0:
@@ -2690,5 +2860,7 @@ class cleaning:
             if verbose:
                 print(f"Colored image saved in {saved}")
         return {"rgb": rgb, "bands": [band[box] for band in bands], "crop_box": crop_box, "transforms": transforms, "file": saved,
+                "saturated_pixels": None if saturated_union is None else saturated_union[box],
+                "bad_columns": None if bad_union is None else bad_union[box], "saturation_levels": list(levels),
                 "names": names, "colors": list(colors), "header": header, "exposure_times": list(exposure_times),
                 "remove_saturated_pixels": removed_trails, "remove_stars": removed_stars}

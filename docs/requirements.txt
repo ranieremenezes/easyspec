@@ -1,7 +1,9 @@
 # Packages needed to BUILD the documentation on Read the Docs.
 # easyspec itself is NOT installed from PyPI: conf.py documents the code of this repository directly.
-# ccdproc, astroscrappy, emcee, corner, dust_extinction, tqdm and photutils are mocked in conf.py, so they are not needed here.
+# ccdproc, emcee, corner, dust_extinction and photutils are mocked in conf.py, so they are not needed here.
+# setuptools_scm gives the version of the code (from the git tags) shown in the documentation.
 sphinx>=7.1
+setuptools_scm>=8
 numpy
 scipy
 astropy

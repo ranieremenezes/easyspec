@@ -23,6 +23,15 @@ Main spectroscopy tutorials
 * `spectroscopy_tracing_easyspec <https://github.com/ranieremenezes/easyspec/blob/main/tutorial/spectroscopy_tracing_easyspec.ipynb>`_: here we will show you how to extract your spectra and calibrate them in wavelength and flux.
 * `spectral_analysis_easyspec <https://github.com/ranieremenezes/easyspec/blob/main/tutorial/spectral_analysis_easyspec.ipynb>`_: finally, we show you how to fit a model to each line of your spectrum with an MCMC approach and recover physical quantities such as redshift, dispersion velocity, FWHM, line flux and many more.
 
+Spectroscopy video tutorials (YouTube)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The main spectroscopy tutorials are also available as videos on the easyastro YouTube channel:
+
+* `Long-slit spectroscopy with easyspec – Part 1: image reduction (bias, flats, cosmic rays) <https://www.youtube.com/watch?v=fBwdlYzOrjQ>`_
+* `Long-slit spectroscopy with easyspec – Part 2: extraction, wavelength and flux calibration <https://www.youtube.com/watch?v=5ZysXbwe5gk>`_
+* `Long-slit spectroscopy with easyspec – Part 3: spectral analysis <https://www.youtube.com/watch?v=Y7_tEpiAUqw>`_
+
 Photometry tutorials
 ~~~~~~~~~~~~~~~~~~~~
 
@@ -57,3 +66,4 @@ Contents
    data_cleaning
    line_models
    modules
+   citing

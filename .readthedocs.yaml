@@ -4,6 +4,11 @@ build:
   os: "ubuntu-22.04"
   tools:
     python: "3.11"
+  jobs:
+    post_checkout:
+      # Read the Docs clones only the last commits, without the tags: the full history is needed for the version shown in the
+      # documentation (setuptools_scm, see docs/source/conf.py)
+      - git fetch --unshallow --tags || true
 
 python:
   install:

@@ -20,7 +20,8 @@ Typical workflow (calibrated aperture photometry of a cluster):
     solution = phot.fit_standard_star_solution(standard_tables, catalogue="landolt", color_index=("B", "V"))   # images with WCS
     # without WCS, give the standards by hand: fit_standard_star_solution(standard_tables, standard_stars=..., ...)
     cluster = phot.load_images(["master_target_open_cluster_B.fits", "master_target_open_cluster_V.fits"])
-    catalogue = phot.calibrate_magnitudes(phot.aperture_photometry(cluster), solution)
+    tables = phot.aperture_photometry(cluster, diagnostic_plot_fwhm_stars=True)   # also diagnostic_plot_background, diagnostic_plot_aperture
+    catalogue = phot.calibrate_magnitudes(tables, solution)            # reddening=<E(B-V)> adds dereddened columns
     phot.plot_color_magnitude_diagram(catalogue)
 """
 
@@ -51,6 +52,46 @@ def _image_normalization(data, image_scale="log", percentile_interval=99.5, log_
     finite = np.asarray(data)[np.isfinite(data)]
     stretch = LogStretch(a=log_strength) if image_scale == "log" else LinearStretch()
     return ImageNormalize(finite, interval=PercentileInterval(percentile_interval), stretch=stretch)
+
+
+def _image_cmap(name="gray"):
+    """Colormap for images: pixels without data (NaN, e.g. the edges left by the alignment of the images) are drawn in black, not white."""
+    return plt.get_cmap(name).with_extremes(bad="black")
+
+
+def _colorbar(figure, axis, mappable, label=None):
+    """Colorbar with exactly the height of the image drawn in 'axis'."""
+    from mpl_toolkits.axes_grid1 import make_axes_locatable
+    color_bar = figure.colorbar(mappable, cax=make_axes_locatable(axis).append_axes("right", size="4%", pad=0.08))
+    if label:
+        color_bar.set_label(label)
+    return color_bar
+
+
+def _data_limits(data, x_offset=0.0, y_offset=0.0):
+    """
+    Limits ((x_min, x_max), (y_min, y_max)) of the smallest rectangle that contains all the pixels with data (finite values): the rows and
+    columns without any data, e.g. the edges left by the alignment of the combined images, are left out of the plots.
+    """
+    finite = np.isfinite(data)
+    if finite.any():
+        columns, rows = np.flatnonzero(finite.any(axis=0)), np.flatnonzero(finite.any(axis=1))
+    else:
+        columns, rows = np.array([0, data.shape[1] - 1]), np.array([0, data.shape[0] - 1])
+    return ((x_offset + columns[0] - 0.5, x_offset + columns[-1] + 0.5), (y_offset + rows[0] - 0.5, y_offset + rows[-1] + 0.5))
+
+
+def _crop_to_data(axes, data, x_offset=0.0, y_offset=0.0):
+    """Show in each axis only the region of the image with data (see _data_limits())."""
+    (x_min, x_max), (y_min, y_max) = _data_limits(data, x_offset, y_offset)
+    for axis in np.atleast_1d(axes):
+        axis.set_xlim(x_min, x_max)
+        axis.set_ylim(y_min, y_max)
+
+
+def _band_text(image):
+    """'<image name>, band <band>' for the titles of the diagnostic plots."""
+    return f"{image.name}, band {image.band}" if image.band else image.name
 
 
 class photometry:
@@ -178,8 +219,8 @@ class photometry:
     # Detection
     # ==================================================================================================================================
 
-    def find_stars(self, images, detection_threshold=5.0, fwhm="auto", background_box_size=64, minimum_separation=2.5,
-                   maximum_number_of_sources=None, plot=False, verbose=True):
+    def find_stars(self, images, detection_threshold=5.0, fwhm="auto", background_box_size=64, minimum_separation=1.5,
+                   maximum_number_of_sources=None, fwhm_exclude_stars=None, fwhm_star_xy_coords=None, plot=False, verbose=True):
 
         """
         Background estimation, FWHM measurement and star detection.
@@ -200,11 +241,18 @@ class photometry:
             Size (pixels) of the boxes of the background map. It must be larger than the stars, and smaller than the scale of the
             background variations (e.g. the diffuse light of a galaxy or globular cluster: use ~32 there).
         minimum_separation: float
-            Minimum distance between two detections, in units of the FWHM (the default of photutils >= 3.0). Smaller values separate
-            close pairs in crowded fields, at the price of spurious detections on the wings of bright stars (psf_photometry() finds the
-            close companions in its residual images instead).
+            Minimum distance between two detections, in units of the FWHM. Default = 1.5: with the default of photutils >= 3.0 (2.5 FWHM)
+            the fainter star of every pair closer than 2.5 FWHM is lost. Smaller values separate closer pairs in crowded fields, at the
+            price of spurious detections on the wings of bright stars (psf_photometry() also finds close companions in its residual images).
         maximum_number_of_sources: int or None
             Keep only the brightest detections.
+        fwhm_exclude_stars: list of int or None
+            Numbers of the stars (as shown by plot_fwhm_stars(), or by aperture_photometry(diagnostic_plot_fwhm_stars=True)) that are not used to
+            measure the FWHM, e.g. [3, 7] for stars with a close companion or a cosmic ray. Used only with fwhm="auto". The same list is
+            applied to every image.
+        fwhm_star_xy_coords: list of [x, y] or None
+            Stars added by hand to the measurement of the FWHM: 0-based pixel positions (e.g. [[512.3, 801.7], [1200.0, 344.5]]). They
+            are numbered after the automatic ones. Together with fwhm_exclude_stars, this replaces any star of the automatic choice.
         plot: bool
             If True, show each image with the detections.
         verbose: bool
@@ -238,9 +286,19 @@ class photometry:
                                                       maximum_number_of_sources=500)
                     value, fwhm_scatter, number_of_fwhm_stars = aux.measure_fwhm(image, bright_sources,
                                                                                  stamp_size=int(2*np.ceil(3*value) + 1))
+                # Final measurement, with the stars excluded or added by the user and the details of every star (for plot_fwhm_stars())
+                final_stamp = int(2*np.ceil(3*value) + 1) if value > 6 else None
+                value, fwhm_scatter, number_of_fwhm_stars, details = aux.measure_fwhm(
+                    image, bright_sources, stamp_size=final_stamp, excluded_stars=fwhm_exclude_stars, extra_positions=fwhm_star_xy_coords,
+                    return_details=True)
+                if not np.isfinite(value):
+                    raise RuntimeError(f"{image.name}: no star left to measure the FWHM (check fwhm_exclude_stars and fwhm_star_xy_coords).")
+                image.extra["fwhm_stars"] = details
                 image.fwhm = value
             else:
                 image.fwhm = float(fwhm)
+                image.extra["fwhm_stars"] = []
+            image.extra["fwhm_star_settings"] = (tuple(fwhm_exclude_stars or ()), tuple(map(tuple, fwhm_star_xy_coords or ())))
             sources = aux.detect_stars(image, threshold_in_sigmas=detection_threshold, fwhm=image.fwhm,
                                        maximum_number_of_sources=maximum_number_of_sources, minimum_separation=minimum_separation)
             image.extra["sources"] = sources
@@ -262,7 +320,9 @@ class photometry:
 
     def aperture_photometry(self, images, aperture_radius=1.2, sky_annulus=(4.5, 6.5), correction_radius=4.0,
                             apply_aperture_correction=True, correct_background_noise=True, positions=None, detection_threshold=5.0,
-                            fwhm="auto", background_box_size=64, verbose=True):
+                            fwhm="auto", background_box_size=64, fwhm_exclude_stars=None, fwhm_star_xy_coords=None,
+                            main_star_xy_coord=None, diagnostic_plot_background=False, diagnostic_plot_fwhm_stars=False,
+                            diagnostic_plot_aperture=False, verbose=True):
 
         """
         Aperture photometry with a local sky and aperture correction.
@@ -296,7 +356,20 @@ class photometry:
             unresolved stars in crowded fields. For images that were not resampled, in uncrowded fields, the factor is ~1.
         positions: array (N, 2) or None
             Pixel positions (0-based x, y) to measure (forced photometry). If None, the detected sources are used.
-        detection_threshold, fwhm, background_box_size: see find_stars().
+        detection_threshold, fwhm, background_box_size, fwhm_exclude_stars, fwhm_star_xy_coords: see find_stars(). If
+            fwhm_exclude_stars or fwhm_star_xy_coords differ from those of a previous find_stars() run, the stars are found again.
+        main_star_xy_coord: [x, y] or None
+            Star shown in the diagnostic plot of the aperture and sky annulus (0-based pixels; the closest measured star is used). Default:
+            chosen automatically, a bright unflagged star with some excluded pixels in its annulus. Used only with
+            diagnostic_plot_aperture=True.
+        diagnostic_plot_background: bool
+            If True, show for each image the background map, its RMS and the pixels masked as sources (plot_background()).
+        diagnostic_plot_fwhm_stars: bool
+            If True, show for each image the stars used to measure the FWHM: the whole image with these stars, and one panel per star
+            with its 2D Gaussian fit (plot_fwhm_stars()).
+        diagnostic_plot_aperture: bool
+            If True, show for each image the aperture and sky annulus of one star (main_star_xy_coord), with the pixels excluded from
+            the sky and the histogram of the sky pixels (plot_aperture_example()).
         verbose: bool
             If True, print a summary per image.
 
@@ -311,10 +384,11 @@ class photometry:
 
         single_image = isinstance(images, aux.Image)
         output = []
+        requested_fwhm_stars = (tuple(fwhm_exclude_stars or ()), tuple(map(tuple, fwhm_star_xy_coords or ())))
         for image in ([images] if single_image else images):
-            if "sources" not in image.extra:
+            if "sources" not in image.extra or image.extra.get("fwhm_star_settings", ((), ())) != requested_fwhm_stars:
                 self.find_stars(image, detection_threshold=detection_threshold, fwhm=fwhm, background_box_size=background_box_size,
-                                verbose=verbose)
+                                fwhm_exclude_stars=fwhm_exclude_stars, fwhm_star_xy_coords=fwhm_star_xy_coords, verbose=verbose)
             sources = image.extra["sources"]
             if positions is None:
                 star_positions = np.c_[np.asarray(sources["x"], dtype=float), np.asarray(sources["y"], dtype=float)]
@@ -391,6 +465,13 @@ class photometry:
                 warnings.warn(f"{image.name}: the background fluctuates {noise_factor:.1f}x more than the pixel variance predicts (unresolved "
                               "stars or strongly correlated noise); the errors were scaled accordingly. In crowded fields aperture photometry "
                               "is biased by blends: check the 'crowded' flag (16) and prefer psf_photometry().")
+            image.extra["sky_excluded_pixels"] = excluded_pixels
+            if diagnostic_plot_background:
+                self.plot_background(image)
+            if diagnostic_plot_fwhm_stars:
+                self.plot_fwhm_stars(image)
+            if diagnostic_plot_aperture:
+                self.plot_aperture_example(image, table, star_xy_coord=main_star_xy_coord)
         return output[0] if single_image else output
 
     @staticmethod
@@ -416,7 +497,7 @@ class photometry:
         # Peak values above the background plus the background (for the saturation flag)
         flags = aux.quality_flags(image, star_positions, radius, outer_radius, np.asarray(peaks) + background_at_star,
                                   neighbour_positions=detected_positions, neighbour_fluxes=detected_fluxes, own_fluxes=own_fluxes,
-                                  crowding_radius=radius + 1.5*fwhm, signal_to_noise=signal_to_noise)
+                                  crowding_radius=radius + 1.5*fwhm, signal_to_noise=signal_to_noise, fwhm=fwhm)
         return flux, flux_error, sky, sky_standard_deviation, number_of_sky_pixels, signal_to_noise, flags
 
     @staticmethod
@@ -452,6 +533,299 @@ class photometry:
                            "path": image.extra.get("path", image.name)})
         table.meta["wcs"] = image.wcs
         return table
+
+    # ----------------------------------------------------------------------------------------------------------------------------------
+    # Diagnostic plots of aperture_photometry()
+    # ----------------------------------------------------------------------------------------------------------------------------------
+
+    def plot_background(self, image, image_scale="log", percentile_interval=99.5):
+
+        """
+        Diagnostic plot of the background of an image (run find_stars() or aperture_photometry() first): the image with the pixels masked
+        as sources (red), the background map with the grid of boxes where it was measured, and the background RMS.
+
+        Parameters
+        ----------
+        image: Image
+            Image from load_images().
+        image_scale: "log" or "linear"
+            Intensity scale of the image (default "log").
+        percentile_interval: float
+            Percentage of pixels inside the display range of the image.
+        """
+
+        if image.background is None:
+            raise ValueError(f"{image.name}: no background yet; run find_stars() or aperture_photometry() first.")
+        from matplotlib.colors import ListedColormap
+        box_size = image.extra.get("background_box_size")
+        source_mask = image.extra.get("source_mask")
+        number_of_rows, number_of_columns = image.data.shape
+        with plt.rc_context({"axes.linewidth": 0.8, "font.size": 10}):
+            figure, axes = plt.subplots(1, 3, figsize=(17, 6.2))
+            shown = axes[0].imshow(image.data, origin="lower", cmap=_image_cmap("gray"), interpolation="nearest",
+                                   norm=_image_normalization(image.data, image_scale, percentile_interval))
+            if source_mask is not None:
+                axes[0].imshow(np.ma.masked_where(~source_mask, source_mask), origin="lower", cmap=ListedColormap(["#E53935"]),
+                               alpha=0.45, interpolation="nearest")
+            _colorbar(figure, axes[0], shown, r"e$^-$ (" + image_scale + " scale)")
+            axes[0].set_title("image; red: pixels masked as sources", fontsize=14)
+            for axis, values, title, color_map in ((axes[1], image.background, "background map", "magma"),
+                                                   (axes[2], image.background_rms, "background RMS", "viridis")):
+                low, high = np.nanpercentile(values, [1, 99])
+                shown = axis.imshow(values, origin="lower", cmap=_image_cmap(color_map), vmin=low, vmax=high, interpolation="nearest")
+                _colorbar(figure, axis, shown, r"e$^-$ per pixel")
+                axis.set_title(f"{title}: median {np.nanmedian(values):.1f} e$^-$" + (f" ({box_size} px boxes)" if box_size else ""),
+                               fontsize=14)
+                if box_size:
+                    for position in np.arange(box_size, number_of_columns, box_size):
+                        axis.axvline(position - 0.5, color="white", lw=0.4, alpha=0.35)
+                    for position in np.arange(box_size, number_of_rows, box_size):
+                        axis.axhline(position - 0.5, color="white", lw=0.4, alpha=0.35)
+            for axis in axes:
+                axis.set_xlabel("x (pixels)")
+                axis.set_ylabel("y (pixels)")
+                axis.tick_params(direction="in", top=True, right=True, color="0.6")
+            _crop_to_data(axes, image.data)
+            figure.suptitle(f"Background: {_band_text(image)}", fontsize=15)
+            figure.tight_layout()
+            plt.show()
+
+    def plot_fwhm_stars(self, image, image_scale="log", percentile_interval=99.5, number_of_columns=6):
+
+        """
+        Diagnostic plots of the measurement of the FWHM (run find_stars() or aperture_photometry() with fwhm="auto" first):
+
+            1. the whole image with the stars used marked by red circles and their numbers;
+            2. one panel per star: the star, the half-maximum contour of its 2D Gaussian fit (red; grey if the star was not used) and a
+               circle with the diameter of the adopted FWHM (dashed cyan). The last panel shows the radial profiles of all used stars
+               (normalized by the amplitude of their fit) with the Gaussian of the adopted FWHM.
+
+        Stars that look wrong (a companion, a cosmic ray, a trail) can be removed with fwhm_exclude_stars=[numbers], and other stars
+        added with fwhm_star_xy_coords=[[x, y], ...], in find_stars() or aperture_photometry().
+
+        Parameters
+        ----------
+        image: Image
+            Image from load_images().
+        image_scale: "log" or "linear"
+            Intensity scale of the images (default "log").
+        percentile_interval: float
+            Percentage of pixels inside the display range of the whole image.
+        number_of_columns: int
+            Number of panels per row.
+        """
+
+        from matplotlib.patches import Circle, Ellipse
+        details = image.extra.get("fwhm_stars")
+        if not details:
+            print(f"{image.name}: no FWHM stars to show (the FWHM was given by hand, or find_stars() was not run).")
+            return
+        fwhm = image.fwhm
+        used = [detail for detail in details if detail["used"]]
+        with plt.rc_context({"axes.linewidth": 0.8, "font.size": 10}):
+            # 1. The whole image with the stars used
+            figure, axis = plt.subplots(figsize=(9, 8.5))
+            data = image.data - (image.background if image.background is not None else 0)
+            shown = axis.imshow(data, origin="lower", cmap=_image_cmap("gray"), interpolation="nearest",
+                                norm=_image_normalization(data, image_scale, percentile_interval))
+            _colorbar(figure, axis, shown, r"e$^-$ (" + image_scale + " scale)")
+            for detail in used:
+                axis.add_patch(Circle((detail["x"], detail["y"]), radius=max(4*fwhm, 12), fill=False, edgecolor="#FF1744", lw=1.3))
+                axis.annotate(str(detail["number"]), (detail["x"], detail["y"]), xytext=(9, 9), textcoords="offset points",
+                              color="#FF1744", fontsize=9, fontweight="bold")
+            _crop_to_data(axis, data)
+            axis.set_title(f"{_band_text(image)}: {len(used)} stars used for the FWHM; FWHM = {fwhm:.2f} px", fontsize=11)
+            axis.set_xlabel("x (pixels)")
+            axis.set_ylabel("y (pixels)")
+            axis.tick_params(direction="in", top=True, right=True, color="0.6")
+            figure.tight_layout()
+            plt.show()
+
+            # 2. One panel per star, and the radial profiles
+            number_of_panels = len(details) + 1
+            number_of_rows = int(np.ceil(number_of_panels/number_of_columns))
+            figure, axes = plt.subplots(number_of_rows, number_of_columns, figsize=(2.6*number_of_columns, 2.75*number_of_rows),
+                                        squeeze=False)
+            axes = axes.ravel()
+            for axis, detail in zip(axes, details):
+                stamp = detail["stamp"]
+                half_size = stamp.shape[0]//2
+                finite = stamp[np.isfinite(stamp)]
+                if finite.size:
+                    axis.imshow(stamp, origin="lower", cmap=_image_cmap("gray"), interpolation="nearest",
+                                norm=_image_normalization(stamp, image_scale, 99.8, log_strength=100),
+                                extent=(-half_size - 0.5, half_size + 0.5, -half_size - 0.5, half_size + 0.5))
+                color = "#FF1744" if detail["used"] else "0.6"
+                if detail["parameters"] is not None:
+                    _, x_mean, y_mean, sigma_major, sigma_minor, angle = detail["parameters"]
+                    axis.add_patch(Ellipse((x_mean, y_mean), width=sigma_major/aux.GAUSSIAN_FWHM_TO_SIGMA,
+                                           height=sigma_minor/aux.GAUSSIAN_FWHM_TO_SIGMA, angle=np.degrees(angle), fill=False,
+                                           edgecolor=color, lw=1.4))
+                    axis.add_patch(Circle((x_mean, y_mean), radius=fwhm/2, fill=False, edgecolor="#00E5FF", lw=1.1, ls="--"))
+                title = f"#{detail['number']}  {detail['fwhm']:.2f} px" if np.isfinite(detail["fwhm"]) else f"#{detail['number']}"
+                if detail["origin"] == "user":
+                    title += " (yours)"
+                if not detail["used"]:
+                    title += f"\n{detail['reason']}"
+                axis.set_title(title, fontsize=12, color="k" if detail["used"] else "0.45")
+                axis.set_xticks([])
+                axis.set_yticks([])
+            # Radial profiles of the used stars, normalized by the amplitude of their Gaussian fit
+            axis = axes[len(details)]
+            largest_radius = 0.0
+            for detail in used:
+                amplitude, x_mean, y_mean = detail["parameters"][:3]
+                half_size = detail["stamp"].shape[0]//2
+                y_grid, x_grid = np.mgrid[-half_size:half_size + 1, -half_size:half_size + 1]
+                radius = np.hypot(x_grid - x_mean, y_grid - y_mean).ravel()
+                axis.plot(radius, detail["stamp"].ravel()/amplitude, ".", ms=1.5, color="#FF1744", alpha=0.25)
+                largest_radius = max(largest_radius, 2.5*fwhm)
+            model_radius = np.linspace(0, max(largest_radius, 1.0), 200)
+            axis.plot(model_radius, np.exp(-0.5*(model_radius*2.3548/fwhm)**2), color="k", lw=1.5, label=f"FWHM = {fwhm:.2f} px")
+            axis.axhline(0.5, color="#00838F", ls="--", lw=0.9)
+            axis.axvline(fwhm/2, color="#00838F", ls="--", lw=0.9)
+            axis.set_xlim(0, max(largest_radius, 1.0))
+            axis.set_ylim(-0.1, 1.2)
+            axis.set_xlabel("radius (pixels)", fontsize=8)
+            axis.set_title("radial profiles (used stars)", fontsize=12)
+            axis.tick_params(labelsize=7, direction="in")
+            axis.legend(fontsize=7, loc="upper right")
+            for axis in axes[number_of_panels:]:
+                axis.axis("off")
+            figure.suptitle(f"{_band_text(image)}: stars of the FWHM\nRed: half-maximum contour of the 2D Gaussian fit; dashed cyan: adopted "
+                            f"FWHM ({fwhm:.2f} px)\nRemove stars with fwhm_exclude_stars=[numbers]; add stars with "
+                            "fwhm_star_xy_coords=[[x, y], ...]", fontsize=15)
+            figure.tight_layout(rect=(0, 0, 1, 1 - 0.8/(2.75*number_of_rows)))
+            plt.show()
+
+    def plot_aperture_example(self, image, photometry_table, star_xy_coord=None, image_scale="log"):
+
+        """
+        Diagnostic plot of the aperture photometry of one star (run aperture_photometry() first): the star with its aperture and sky
+        annulus, the pixels of the annulus excluded from the sky (other stars, masked pixels) in red, and the histogram of the annulus
+        pixels with the sky level.
+
+        Parameters
+        ----------
+        image: Image
+            Image from load_images(), measured with aperture_photometry().
+        photometry_table: Table
+            Output of aperture_photometry() for this image.
+        star_xy_coord: [x, y] or None
+            Star to show (0-based pixels; the closest star of the table is used). Default: a bright unflagged star with some excluded
+            pixels in its annulus (or the brightest unflagged star).
+        image_scale: "log" or "linear"
+            Intensity scale of the image (default "log").
+        """
+
+        meta = photometry_table.meta
+        if "sky_annulus" not in meta:
+            raise ValueError("The table is not an output of aperture_photometry().")
+        radius = float(meta["aperture_radius"])
+        inner_radius, outer_radius = (float(value) for value in meta["sky_annulus"])
+        excluded = image.bad_pixels.copy()
+        if image.extra.get("sky_excluded_pixels") is not None:
+            excluded |= image.extra["sky_excluded_pixels"]
+        x_all, y_all = np.asarray(photometry_table["x"], dtype=float), np.asarray(photometry_table["y"], dtype=float)
+        flags = np.asarray(photometry_table["flags"])
+        signal_to_noise = np.asarray(photometry_table["signal_to_noise"], dtype=float)
+        number_of_rows, number_of_columns = image.data.shape
+
+        def annulus_pixels(x, y):
+            half_size = int(np.ceil(outer_radius)) + 1
+            x_center, y_center = int(round(x)), int(round(y))
+            rows = slice(max(y_center - half_size, 0), min(y_center + half_size + 1, number_of_rows))
+            columns = slice(max(x_center - half_size, 0), min(x_center + half_size + 1, number_of_columns))
+            y_grid, x_grid = np.mgrid[rows, columns]
+            distance = np.hypot(x_grid - x, y_grid - y)
+            ring = (distance >= inner_radius) & (distance <= outer_radius)
+            return ring, excluded[rows, columns], rows, columns
+
+        if star_xy_coord is not None:
+            distance = np.hypot(x_all - float(star_xy_coord[0]), y_all - float(star_xy_coord[1]))
+            index = int(np.nanargmin(distance))
+            if distance[index] > 2*image.fwhm:
+                warnings.warn(f"No measured star within 2 FWHM of ({star_xy_coord[0]}, {star_xy_coord[1]}); showing the closest one, "
+                              f"{distance[index]:.1f} px away.")
+        else:
+            inside = ((x_all > outer_radius) & (x_all < number_of_columns - 1 - outer_radius) & (y_all > outer_radius)
+                      & (y_all < number_of_rows - 1 - outer_radius))
+            candidates = np.flatnonzero((flags == 0) & inside & (signal_to_noise > 50))
+            if len(candidates) == 0:
+                candidates = np.flatnonzero((flags == 0) & inside)
+            if len(candidates) == 0:
+                candidates = np.flatnonzero(inside) if np.any(inside) else np.arange(len(x_all))
+            # Prefer a star whose annulus has a few excluded pixels (to show them), then the brightest
+            candidates = candidates[np.argsort(-np.nan_to_num(signal_to_noise[candidates]))][:200]
+            fractions = []
+            for candidate in candidates:
+                ring, ring_excluded, _, _ = annulus_pixels(x_all[candidate], y_all[candidate])
+                fractions.append(np.count_nonzero(ring & ring_excluded)/max(np.count_nonzero(ring), 1))
+            fractions = np.array(fractions)
+            good = np.flatnonzero((fractions > 0.03) & (fractions < 0.3))
+            index = int(candidates[good[0]] if len(good) else candidates[0])
+        x, y = x_all[index], y_all[index]
+        ring, ring_excluded, rows, columns = annulus_pixels(x, y)
+        margin = int(np.ceil(0.15*outer_radius)) + 2
+        half_size = int(np.ceil(outer_radius)) + margin
+        x_center, y_center = int(round(x)), int(round(y))
+        view_rows = slice(max(y_center - half_size, 0), min(y_center + half_size + 1, number_of_rows))
+        view_columns = slice(max(x_center - half_size, 0), min(x_center + half_size + 1, number_of_columns))
+        cutout = image.data[view_rows, view_columns]
+        extent = (view_columns.start - 0.5, view_columns.stop - 0.5, view_rows.start - 0.5, view_rows.stop - 0.5)
+        overlay = np.zeros(cutout.shape, dtype=bool)
+        y_view, x_view = np.mgrid[view_rows, view_columns]
+        distance_view = np.hypot(x_view - x, y_view - y)
+        overlay[(distance_view >= inner_radius) & (distance_view <= outer_radius) & excluded[view_rows, view_columns]] = True
+        values = image.data[rows, columns]
+        used_values = values[ring & ~ring_excluded & np.isfinite(values)]
+        excluded_values = values[ring & ring_excluded & np.isfinite(values)]
+        sky = float(photometry_table["sky"][index])
+        sky_standard_deviation = float(photometry_table["sky_standard_deviation"][index])
+        from matplotlib.colors import ListedColormap
+        from matplotlib.lines import Line2D
+        from matplotlib.patches import Circle, Patch
+        with plt.rc_context({"axes.linewidth": 0.8, "font.size": 10}):
+            figure, axes = plt.subplots(1, 2, figsize=(14, 6.2), gridspec_kw={"width_ratios": [1.05, 1]})
+            axis = axes[0]
+            shown = axis.imshow(cutout, origin="lower", cmap=_image_cmap("gray"), interpolation="nearest", extent=extent,
+                                norm=_image_normalization(cutout - sky, image_scale, 99.8))
+            axis.imshow(np.ma.masked_where(~overlay, overlay), origin="lower", cmap=ListedColormap(["#FF1744"]), alpha=0.65,
+                        interpolation="nearest", extent=extent)
+            axis.add_patch(Circle((x, y), radius, fill=False, edgecolor="#FFD54F", lw=1.8))
+            for ring_radius in (inner_radius, outer_radius):
+                axis.add_patch(Circle((x, y), ring_radius, fill=False, edgecolor="#00E5FF", lw=1.4))
+            axis.legend(handles=[Line2D([], [], color="#FFD54F", lw=1.8, label=f"aperture ({radius:.1f} px)"),
+                                 Line2D([], [], color="#00E5FF", lw=1.4, label=f"sky annulus ({inner_radius:.1f}-{outer_radius:.1f} px)"),
+                                 Patch(color="#FF1744", alpha=0.65, label=f"excluded from the sky ({np.count_nonzero(ring & ring_excluded)} px)")],
+                        loc="upper right", fontsize=8, framealpha=0.8)
+            axis.set_xlim(extent[0], extent[1])
+            axis.set_ylim(extent[2], extent[3])
+            axis.set_xlabel("x (pixels)")
+            axis.set_ylabel("y (pixels)")
+            identifier = photometry_table["id"][index] if "id" in photometry_table.colnames else index + 1
+            axis.set_title(f"star {identifier} at ({x:.1f}, {y:.1f}): S/N = {signal_to_noise[index]:.0f}, flags = {flags[index]}",
+                           fontsize=14)
+            axis = axes[1]
+            if used_values.size:
+                low, high = np.percentile(used_values, [0.5, 99.5])
+                low, high = min(low, sky - 5*sky_standard_deviation), max(high, sky + 5*sky_standard_deviation)
+                bins = np.linspace(low, high, 60)
+                axis.hist(used_values, bins=bins, color="#00ACC1", alpha=0.8, label=f"used ({used_values.size} px)")
+                if excluded_values.size:
+                    axis.hist(np.clip(excluded_values, low, high), bins=bins, histtype="step", color="#FF1744", lw=1.4,
+                              label=f"excluded ({excluded_values.size} px; brighter ones at the right edge)")
+                axis.axvline(sky, color="#F9A825", lw=2, label=rf"sky = {sky:.1f} e$^-$ per pixel")
+                axis.axvspan(sky - sky_standard_deviation, sky + sky_standard_deviation, color="#F9A825", alpha=0.15,
+                             label=rf"$\pm 1\sigma$ = {sky_standard_deviation:.1f} e$^-$")
+            axis.set_xlabel(r"pixel value in the sky annulus (e$^-$)")
+            axis.set_ylabel("number of pixels")
+            axis.set_title("sky: sigma-clipped median of the used pixels", fontsize=14)
+            axis.legend(fontsize=8)
+            axis.tick_params(direction="in", top=True, right=True)
+            figure.suptitle(f"Aperture and sky annulus: {_band_text(image)}", fontsize=15)
+            figure.tight_layout()
+            plt.show()
 
     # ==================================================================================================================================
     # PSF photometry
@@ -655,15 +1029,14 @@ class photometry:
         if show_stars and table is not None:
             x, y = np.asarray(table["x"], dtype=float), np.asarray(table["y"], dtype=float)
             stars_inside = (x > extent[0]) & (x < extent[1]) & (y > extent[2]) & (y < extent[3])
-        panels = ((data, f"1/3  Image $-$ background ({image.name})"),
+        panels = ((data, f"1/3  Image $-$ background ({_band_text(image)})"),
                   (model_image, "2/3  Model: PSF of every fitted star"),
                   (residual, r"3/3  Residual: image $-$ model"))
         for index, (panel, title) in enumerate(panels):
             with plt.rc_context({"axes.linewidth": 0.8, "font.size": 11}):
                 figure, axis = plt.subplots(figsize=(10, 9))
-                shown = axis.imshow(panel, origin="lower", cmap="magma", norm=normalization, extent=extent, interpolation="nearest")
-                color_bar = figure.colorbar(shown, ax=axis, fraction=0.046, pad=0.02)
-                color_bar.set_label(r"e$^-$ (" + image_scale + " scale)")
+                shown = axis.imshow(panel, origin="lower", cmap=_image_cmap("magma"), norm=normalization, extent=extent, interpolation="nearest")
+                _colorbar(figure, axis, shown, r"e$^-$ (" + image_scale + " scale)")
                 axis.set_title(title, fontsize=13)
                 axis.set_xlabel("x (pixels)")
                 axis.set_ylabel("y (pixels)")
@@ -684,6 +1057,7 @@ class photometry:
                         axis.scatter(x[found_later], y[found_later], s=0.4*marker_size, marker="x", color="#4FC3F7", linewidths=0.7,
                                      label=f"found in the residual images ({np.count_nonzero(found_later)})")
                         axis.legend(loc="upper right", fontsize=9, framealpha=0.7)
+                _crop_to_data(axis, data, x_offset, y_offset)
                 plt.tight_layout()
                 plt.show()
 
@@ -977,7 +1351,7 @@ class photometry:
     def fit_standard_star_solution(self, photometry_tables, catalogue="landolt", standard_stars=None, standard_stars_image=None,
                                    bands=None, color_index=("B", "V"), fit_extinction=True, fit_color_term=True, fixed_extinction=None,
                                    fixed_color_term=None, accepted_flags=0, clip_sigma=3.0, position_tolerance=None, minimum_common_stars=5,
-                                   search_radius=30.0, plot=True, verbose=True):
+                                   search_radius=30.0, plot=True, diagnostic_plot_calib_plane=True, verbose=True):
 
         """
         Photometric solution (zero point, extinction coefficient and color term of each band) from standard stars.
@@ -1040,6 +1414,9 @@ class photometry:
             found.
         plot: bool
             If True, plot the residuals against airmass, color and magnitude.
+        diagnostic_plot_calib_plane: bool
+            If True, show for each band the fitted plane M - m_inst = ZP - k X - c (color) with the measurements of the standards, in 3D,
+            seen from two angles.
         verbose: bool
             If True, print the solution.
 
@@ -1130,12 +1507,18 @@ class photometry:
                       f"{result['rms']:.4f} mag, reduced chi2 = {result['reduced_chi2']:.2f}, {result['number_used']}/"
                       f"{result['number_total']} measurements used")
         if plot:
-            self.plot_standard_star_solution(solution)
+            self.plot_standard_star_solution(solution, plot_3d=False)
+        if diagnostic_plot_calib_plane:
+            for band in [band for band in solution if band != "color_index"]:
+                self._plot_standard_star_plane(solution, band)
         self.standard_star_solution = solution
         return solution
 
-    def plot_standard_star_solution(self, solution=None):
-        """Residuals of the standard-star solution against airmass, color and standard magnitude (one row per band)."""
+    def plot_standard_star_solution(self, solution=None, plot_3d=True):
+        """
+        Residuals of the standard-star solution against airmass, color and standard magnitude (one row per band), and (plot_3d=True) the
+        fitted plane M - m_inst = ZP - k X - c (color) with the measurements, in 3D, seen from two angles (one figure per band).
+        """
         solution = solution or self.standard_star_solution
         bands = [band for band in solution if band != "color_index"]
         if not bands:
@@ -1155,10 +1538,61 @@ class photometry:
                 axis.set_xlabel(label)
             row[0].set_ylabel(f"{band}: residual (mag)")
             values = solution[band]["coefficients"]
-            row[0].set_title(f"ZP = {values['ZP']:.3f}, k = {values['k']:.3f}, c = {values['c']:+.3f}, rms = {solution[band]['rms']:.3f}",
+            row[0].set_title(f"Band {band}:  ZP = {values['ZP']:.3f}, k = {values['k']:.3f}, c = {values['c']:+.3f}, rms = {solution[band]['rms']:.3f}",
                              fontsize=10, loc="left")
             row[2].invert_xaxis()
             row[0].legend(fontsize=8)
+        figure.tight_layout()
+        plt.show()
+        if plot_3d:
+            for band in bands:
+                self._plot_standard_star_plane(solution, band)
+
+    @staticmethod
+    def _plot_standard_star_plane(solution, band, view_angles=((22, -55), (8, 30))):
+        """3D view of the fitted plane of one band, with the measurements and their residuals (vertical lines), from two angles."""
+        data = solution[band]["data"]
+        values = solution[band]["coefficients"]
+        color_name = "-".join(solution["color_index"])
+        airmass = np.asarray(data["airmass"], dtype=float)
+        color = np.asarray(data["color"], dtype=float)
+        difference = np.asarray(data["standard_magnitude"], dtype=float) - np.asarray(data["instrumental_magnitude"], dtype=float)
+        used = np.asarray(data["used"], dtype=bool)
+
+        def plane(x, c):
+            return values["ZP"] - values["k"]*x - values["c"]*c
+
+        def padded_range(array, minimum_span):
+            low, high = float(np.min(array)), float(np.max(array))
+            pad = max(0.15*(high - low), 0.5*max(minimum_span - (high - low), 0))
+            return low - pad, high + pad
+
+        x_low, x_high = padded_range(airmass, 0.1)
+        c_low, c_high = padded_range(color, 0.3)
+        x_grid, c_grid = np.meshgrid(np.linspace(x_low, x_high, 12), np.linspace(c_low, c_high, 12))
+        figure = plt.figure(figsize=(13, 5.6))
+        for panel, (elevation, azimuth) in enumerate(view_angles, start=1):
+            axis = figure.add_subplot(1, 2, panel, projection="3d")
+            axis.plot_surface(x_grid, c_grid, plane(x_grid, c_grid), color="#F9A825", alpha=0.35, edgecolor="#F57F17", linewidth=0.3)
+            for x, c, z, is_used in zip(airmass, color, difference, used):
+                axis.plot([x, x], [c, c], [plane(x, c), z], color="0.4" if is_used else "#E53935", lw=0.8)
+            axis.scatter(airmass[used], color[used], difference[used], color="#1E88E5", s=28, depthshade=False, label="used")
+            if np.any(~used):
+                axis.scatter(airmass[~used], color[~used], difference[~used], color="#E53935", marker="x", s=36, depthshade=False,
+                             label="rejected")
+            axis.set_xlabel("airmass X", labelpad=8)
+            axis.set_ylabel(color_name, labelpad=8)
+            axis.set_zlabel(r"$M - m_{inst}$ (mag)", labelpad=10)
+            axis.view_init(elev=elevation, azim=azimuth)
+            axis.tick_params(labelsize=8)
+            if panel == 1:
+                axis.legend(fontsize=8, loc="upper left")
+        if np.ptp(airmass) < 0.1:
+            note = f" (standards at a single airmass, X = {np.mean(airmass):.2f}: k is not constrained by the data)"
+        else:
+            note = ""
+        figure.suptitle(f"Band {band}: M - m_inst = ZP - k X - c ({color_name});  ZP = {values['ZP']:.3f}, k = {values['k']:.3f}, "
+                        f"c = {values['c']:+.3f}{note}", fontsize=11)
         figure.tight_layout()
         plt.show()
 
@@ -1166,7 +1600,8 @@ class photometry:
     # Calibration of the science images
     # ==================================================================================================================================
 
-    def calibrate_magnitudes(self, photometry_tables, solution=None, maximum_separation=None, color_index_values=None, verbose=True):
+    def calibrate_magnitudes(self, photometry_tables, solution=None, maximum_separation=None, color_index_values=None, reddening=None,
+                             Rv=3.1, band_wavelengths=None, verbose=True):
 
         """
         Calibrated magnitudes of the stars of science images.
@@ -1187,6 +1622,16 @@ class photometry:
             Maximum distance (pixels) when matching the two bands (default: 1 FWHM).
         color_index_values: float or array
             Color index of the stars, for single-band calibration.
+        reddening: float or None
+            Color excess E(B-V) (mag) of the interstellar dust in front of the stars. If given, dereddened magnitudes and colors are
+            added as new columns <band>_0 and <color>_0 (e.g. V_0, B-V_0), with A_band from the Fitzpatrick (1999) law of R(V) = Rv
+            (see aux_photometry.extinction_in_bands()); the observed columns are kept. The uncertainty of E(B-V) is not propagated.
+            Use it only for stars behind the same dust column (e.g. the members of a cluster): field stars at other distances are
+            reddened differently.
+        Rv: float
+            Ratio of total to selective extinction, A_V/E(B-V) (default 3.1, the mean of the Milky Way).
+        band_wavelengths: dict or None
+            Effective wavelengths (Angstrom) of bands that are not in aux_photometry.EFFECTIVE_WAVELENGTHS, e.g. {"Halpha": 6563}.
         verbose: bool
             If True, print a summary.
 
@@ -1243,6 +1688,18 @@ class photometry:
                                                          color_name: float(np.hypot(calibration_errors[2],
                                                                                     np.hypot(correction_error[first_band],
                                                                                              correction_error[second_band])))}})
+            if reddening is not None:
+                extinction = aux.extinction_in_bands((first_band, second_band), reddening, Rv, band_wavelengths)
+                catalogue[first_band + "_0"] = catalogue[first_band] - extinction[first_band]
+                catalogue[second_band + "_0"] = catalogue[second_band] - extinction[second_band]
+                catalogue[color_name + "_0"] = catalogue[color_name] - (extinction[first_band] - extinction[second_band])
+                catalogue.meta["reddening"] = {"E(B-V)": float(reddening), "Rv": float(Rv), "law": "Fitzpatrick (1999)",
+                                               "extinction": {band: float(value) for band, value in extinction.items()}}
+                if verbose:
+                    print(f"Dereddened with E(B-V) = {reddening}, R(V) = {Rv}: A_{first_band} = {extinction[first_band]:.3f}, "
+                          f"A_{second_band} = {extinction[second_band]:.3f}, E({color_name}) = "
+                          f"{extinction[first_band] - extinction[second_band]:.3f} mag (columns {first_band}_0, {second_band}_0, "
+                          f"{color_name}_0)")
             catalogue.sort(second_band)
             catalogue["id"] = np.arange(1, len(catalogue) + 1)
             if verbose:
@@ -1275,6 +1732,14 @@ class photometry:
             catalogue.meta["calibration_error"] = {band: float(np.hypot(np.sqrt(gradient @ covariance @ gradient),
                                                                         table.meta.get("aperture_correction_magnitude_error", 0.0)))}
             catalogue.meta["bands"] = (band,)
+            if reddening is not None:
+                extinction = aux.extinction_in_bands((band,), reddening, Rv, band_wavelengths)
+                catalogue[band + "_0"] = catalogue[band] - extinction[band]
+                catalogue.meta["reddening"] = {"E(B-V)": float(reddening), "Rv": float(Rv), "law": "Fitzpatrick (1999)",
+                                               "extinction": {band: float(extinction[band])}}
+                if verbose:
+                    print(f"Band {band}: dereddened with E(B-V) = {reddening}, R(V) = {Rv}: A_{band} = {extinction[band]:.3f} mag "
+                          f"(column {band}_0)")
             catalogues.append(catalogue)
         return catalogues[0] if len(catalogues) == 1 else catalogues
 
@@ -1918,10 +2383,9 @@ class photometry:
 
         with plt.rc_context({"axes.linewidth": 0.8, "font.size": 11}):
             figure, axis = plt.subplots(figsize=(9.5, 9))
-            shown = axis.imshow(image.data, origin="lower", cmap="magma", norm=_image_normalization(image.data, image_scale, 99.5),
+            shown = axis.imshow(image.data, origin="lower", cmap=_image_cmap("magma"), norm=_image_normalization(image.data, image_scale, 99.5),
                                 interpolation="nearest")
-            color_bar = figure.colorbar(shown, ax=axis, fraction=0.046, pad=0.02)
-            color_bar.set_label(r"e$^-$ (" + image_scale + " scale)")
+            _colorbar(figure, axis, shown, r"e$^-$ (" + image_scale + " scale)")
             for edge in edges:
                 draw_ellipse(axis, edge, color="#4FC3F7", lw=0.8, alpha=0.9)
             axis.plot([], [], color="#4FC3F7", lw=0.8, label=f"annuli edges ({len(profile)} annuli)")
@@ -1938,7 +2402,7 @@ class photometry:
                 inset = axis.inset_axes([0.62, 0.02, 0.36, 0.36])
                 rows = slice(max(int(center[1] - zoom_radius), 0), int(center[1] + zoom_radius) + 1)
                 columns = slice(max(int(center[0] - zoom_radius), 0), int(center[0] + zoom_radius) + 1)
-                inset.imshow(image.data, origin="lower", cmap="magma", interpolation="nearest",
+                inset.imshow(image.data, origin="lower", cmap=_image_cmap("magma"), interpolation="nearest",
                              norm=_image_normalization(image.data[rows, columns], image_scale, 99.9, log_strength=30))
                 for edge in edges[edges <= zoom_radius*1.5]:
                     draw_ellipse(inset, edge, color="#4FC3F7", lw=0.7, alpha=0.9)
@@ -1953,7 +2417,8 @@ class photometry:
                     spine.set_edgecolor("white")
                 axis.indicate_inset_zoom(inset, edgecolor="white", alpha=0.8)
             shape_text = "circular" if ellipticity == 0 else f"elliptical, e = {ellipticity:.2f}, PA = {position_angle:.0f} deg"
-            axis.set_title(f"{image.name}: annuli of the surface-brightness profile ({shape_text})", fontsize=12)
+            _crop_to_data(axis, image.data)
+            axis.set_title(f"{_band_text(image)}: annuli of the surface-brightness profile ({shape_text})", fontsize=12)
             axis.set_xlabel("x (pixels)")
             axis.set_ylabel("y (pixels)")
             axis.grid(True, linestyle=":", linewidth=0.7, alpha=0.4, color="white")
@@ -2183,10 +2648,9 @@ class photometry:
         data = image.data - background
         with plt.rc_context({"axes.linewidth": 0.8, "font.size": 11}):
             figure, axis = plt.subplots(figsize=(9.5, 9))
-            shown = axis.imshow(data, origin="lower", cmap="magma", norm=_image_normalization(data, image_scale, percentile_interval),
+            shown = axis.imshow(data, origin="lower", cmap=_image_cmap("magma"), norm=_image_normalization(data, image_scale, percentile_interval),
                                 interpolation="nearest")
-            color_bar = figure.colorbar(shown, ax=axis, fraction=0.046, pad=0.02)
-            color_bar.set_label(r"e$^-$ (" + image_scale + " scale)")
+            _colorbar(figure, axis, shown, r"e$^-$ (" + image_scale + " scale)")
             for index, (x, y) in enumerate(positions):
                 if index == 0 or index in comparisons:
                     continue
@@ -2202,8 +2666,7 @@ class photometry:
             axis.add_patch(plt.Circle((x, y), radius, fill=False, color="#E74C3C", lw=2.0, label="target"))
             axis.add_patch(plt.Circle((x, y), inner_radius, fill=False, color="#E74C3C", lw=0.7, ls="--", alpha=0.8, label="sky annulus"))
             axis.add_patch(plt.Circle((x, y), outer_radius, fill=False, color="#E74C3C", lw=0.7, ls="--", alpha=0.8))
-            axis.set_xlim(-0.5, data.shape[1] - 0.5)
-            axis.set_ylim(-0.5, data.shape[0] - 0.5)
+            _crop_to_data(axis, data)
             axis.set_aspect("equal")
             axis.set_title(f"{light_curve.meta.get('object', '')}: reference frame {image.name} ({light_curve.meta['comparison_choice']} "
                            f"comparison stars)", fontsize=12)
@@ -2592,10 +3055,9 @@ class photometry:
             else:
                 figure = axis.figure
             data = image.data - (image.background if image.background is not None else 0)
-            shown = axis.imshow(data, origin="lower", cmap="magma", norm=_image_normalization(data, image_scale, percentile_interval),
+            shown = axis.imshow(data, origin="lower", cmap=_image_cmap("magma"), norm=_image_normalization(data, image_scale, percentile_interval),
                                 interpolation="nearest")
-            color_bar = figure.colorbar(shown, ax=axis, fraction=0.046, pad=0.02)
-            color_bar.set_label(r"e$^-$ (" + image_scale + " scale)")
+            _colorbar(figure, axis, shown, r"e$^-$ (" + image_scale + " scale)")
             marker_size = (marker_radius or 2*(image.fwhm or 3.0))**2
             if photometry_table is not None:
                 unflagged = np.asarray(photometry_table["flags"]) == 0
@@ -2610,6 +3072,13 @@ class photometry:
                 axis.legend(loc="upper right", fontsize=9, framealpha=0.7)
             if standard_stars is not None:
                 stars = aux.read_catalogue(standard_stars, require_coordinates=False)
+                (x_min, x_max), (y_min, y_max) = _data_limits(data)
+                outside = ((np.asarray(stars["x"], dtype=float) < x_min) | (np.asarray(stars["x"], dtype=float) > x_max) |
+                           (np.asarray(stars["y"], dtype=float) < y_min) | (np.asarray(stars["y"], dtype=float) > y_max))
+                if np.any(outside):
+                    warnings.warn(f"{image.name}: {np.count_nonzero(outside)} of the standard stars fall outside the region of the image with "
+                                  "data (not shown): " + ", ".join(f"({float(star['x']):.1f}, {float(star['y']):.1f})"
+                                                                   for star in stars[outside]))
                 axis.scatter(stars["x"], stars["y"], s=4*marker_size, facecolors="none", edgecolors="#69F0AE", lw=1.2,
                              label=f"standard stars ({len(stars)})")
                 for index, star in enumerate(stars):
@@ -2622,6 +3091,7 @@ class photometry:
                     axis.annotate(label, (float(star["x"]), float(star["y"])), xytext=(8, 8), textcoords="offset points", color="#69F0AE",
                                   fontsize=9)
                 axis.legend(loc="upper right", fontsize=9, framealpha=0.7)
+            _crop_to_data(axis, data)
             axis.set_title(image.name + (f" ({image.band})" if image.band else ""), fontsize=12)
             axis.set_xlabel("x (pixels)")
             axis.set_ylabel("y (pixels)")
@@ -2632,8 +3102,8 @@ class photometry:
                 plt.show()
         return axis
 
-    def plot_color_magnitude_diagram(self, catalogue, accepted_flags=0, maximum_color_error=0.2, isochrone=None, title=None, axis=None,
-                                     color_by_density=True, show_error_bars=True, show_flagged=True):
+    def plot_color_magnitude_diagram(self, catalogue, accepted_flags=0, maximum_color_error=0.2, main_sequence=None, distance_modulus=None,
+                                     title=None, axis=None, color_by_density=True, show_error_bars=True, show_flagged=True, dereddened=None):
 
         """
         Color-magnitude diagram of a two-band catalogue from calibrate_magnitudes().
@@ -2646,9 +3116,14 @@ class photometry:
             Stars with (flags & ~accepted_flags) != 0 are drawn in grey (default: all flagged stars).
         maximum_color_error: float
             Stars with a color error above this are not shown.
-        isochrone: dict or None
-            Optional curve {"color": array, "magnitude": array, "label": str} (e.g. an isochrone shifted by the distance modulus and
-            reddening).
+        main_sequence: dict, list of dict or None
+            Curve drawn over the stars of a dereddened diagram (catalogue from calibrate_magnitudes(..., reddening=...)), shifted by
+            distance_modulus: a dict {"color": array, "absolute_magnitude": array, "label": str}, with the intrinsic color of the diagram
+            (e.g. (B - V)_0) and the absolute magnitude of its vertical axis (the second band, e.g. M_V). It can be a main sequence of the
+            literature, a zero-age main sequence or an isochrone of stellar models; put its reference in the label, which goes to the
+            legend. A list draws several curves.
+        distance_modulus: float or None
+            True distance modulus (m - M)_0 of the cluster, required with main_sequence.
         title: string
             Plot title.
         axis: matplotlib axis or None
@@ -2659,13 +3134,30 @@ class photometry:
             Show the median color and magnitude errors in bins of magnitude, on the right side of the diagram.
         show_flagged: bool
             Show the flagged stars (in light grey).
+        dereddened: bool or None
+            Plot the dereddened color and magnitude (columns <color>_0 and <band>_0, from calibrate_magnitudes(reddening=...)). Default
+            (None): yes if the catalogue has them.
         """
 
         first_band, second_band = catalogue.meta["bands"]
         color_name = f"{first_band}-{second_band}"
+        if dereddened is None:
+            dereddened = color_name + "_0" in catalogue.colnames
+        if dereddened and color_name + "_0" not in catalogue.colnames:
+            raise ValueError("The catalogue has no dereddened columns: use calibrate_magnitudes(..., reddening=<E(B-V)>).")
+        main_sequences = []
+        if main_sequence is not None:
+            if not dereddened:
+                raise ValueError("main_sequence is drawn only on a dereddened diagram: use calibrate_magnitudes(..., reddening=<E(B-V)>) and "
+                                 "plot_color_magnitude_diagram(..., dereddened=True).")
+            if distance_modulus is None:
+                raise ValueError("main_sequence needs the true distance modulus of the cluster: distance_modulus=<(m - M)_0>.")
+            for curve in (main_sequence if isinstance(main_sequence, (list, tuple)) else [main_sequence]):
+                main_sequences.append(aux.main_sequence_curve(curve))
+        suffix = "_0" if dereddened else ""
         flags = np.asarray(catalogue["flags"])
-        color = np.asarray(catalogue[color_name], dtype=float)
-        magnitude = np.asarray(catalogue[second_band], dtype=float)
+        color = np.asarray(catalogue[color_name + suffix], dtype=float)
+        magnitude = np.asarray(catalogue[second_band + suffix], dtype=float)
         color_error = np.asarray(catalogue[color_name + "_error"], dtype=float)
         magnitude_error = np.asarray(catalogue[second_band + "_error"], dtype=float)
         shown = np.isfinite(color) & np.isfinite(magnitude) & (color_error < maximum_color_error)
@@ -2693,8 +3185,8 @@ class photometry:
                 else:
                     axis.scatter(color[unflagged], magnitude[unflagged], s=7, color="#2C3E50", linewidths=0, zorder=2,
                                  label=f"unflagged ({np.count_nonzero(unflagged)})")
-            if isochrone is not None:
-                axis.plot(isochrone["color"], isochrone["magnitude"], color="#E74C3C", lw=1.8, zorder=3, label=isochrone.get("label"))
+            for (curve_color, curve_magnitude, curve_label), line_color in zip(main_sequences, ["#E74C3C", "#2E86DE", "#F39C12", "#8E44AD"]*3):
+                axis.plot(curve_color, curve_magnitude + distance_modulus, color=line_color, lw=1.8, zorder=5, label=curve_label)
             if show_error_bars and np.count_nonzero(unflagged) > 10:
                 # Typical errors in bins of 1 magnitude, drawn at the right edge of the diagram
                 low, high = np.floor(np.nanmin(magnitude[unflagged])), np.ceil(np.nanmax(magnitude[unflagged]))
@@ -2718,8 +3210,12 @@ class photometry:
                 axis.set_ylim(magnitude_high + 0.3, magnitude_low - 0.3)
             else:
                 axis.invert_yaxis()
-            axis.set_xlabel(f"${first_band} - {second_band}$")
-            axis.set_ylabel(f"${second_band}$")
+            if dereddened:
+                axis.set_xlabel(f"$({first_band} - {second_band})_0$")
+                axis.set_ylabel(f"${second_band}_0$")
+            else:
+                axis.set_xlabel(f"${first_band} - {second_band}$")
+                axis.set_ylabel(f"${second_band}$")
             axis.minorticks_on()
             axis.tick_params(which="both", direction="in", top=True, right=True)
             axis.grid(True, which="major", linestyle=":", linewidth=0.8, alpha=0.5)
@@ -2728,6 +3224,8 @@ class photometry:
             text = title or catalogue.meta.get("object") or ""
             method = catalogue.meta.get("method")
             method_name = {"psf": "PSF", "aperture": "aperture"}.get(method, method)
+            if dereddened and title is None and catalogue.meta.get("reddening"):
+                text += f" (dereddened: E(B-V) = {catalogue.meta['reddening']['E(B-V)']:g}, R(V) = {catalogue.meta['reddening']['Rv']:g})"
             axis.set_title(f"{text}" + (f" ({method_name} photometry)" if method and title is None else ""), fontsize=12)
             if show:
                 plt.tight_layout()

@@ -36,7 +36,8 @@ FLAG_BITS = {1: "saturated (peak above the saturation level)",
              2: "bad pixels in the aperture (data quality mask: non-finite or flat field not applied)",
              4: "cosmic-ray pixels (replaced by LACosmic) in the aperture",
              8: "aperture or sky annulus partly outside the image",
-             16: "crowded: another detected source closer than (aperture radius + 1.5 FWHM) and brighter than 1% of this star",
+             16: "crowded: the light of the detected neighbours inside the aperture is more than 1% of the light of this star "
+                 "(PSF photometry: another source closer than 0.8 FWHM and brighter than 1% of this star)",
              32: "low signal-to-noise (S/N < 5)",
              64: "PSF fit problem (fit did not converge, position at the edge of its bounds, or poor fit quality)"}
 
@@ -207,6 +208,66 @@ def centroid_column_names(table):
     raise KeyError(f"No centroid columns in {table.colnames}.")
 
 
+def fill_saturated_cores(image, residual, bad_pixels, minimum_boundary_in_sigmas=20.0):
+    """
+    Groups of unusable pixels surrounded by bright pixels (saturated cores of stars, set to NaN by the reduction) are filled with a value
+    above the saturation level, so that the stars are detected and later flagged as saturated (flag 1). Groups of unusable pixels on the
+    sky (bad columns, regions without data) are left masked. Returns the filled residual image, the updated mask of bad pixels and the
+    centres (x, y, fill value, radius) of the filled cores.
+    """
+    unusable = bad_pixels.copy()
+    if image.mask is not None:
+        unusable &= ~(np.asarray(image.mask) & 8).astype(bool)      # pixels without data (outside the field of view) are never stars
+    labels, number_of_groups = ndimage.label(unusable)
+    centres = []
+    if number_of_groups == 0:
+        return residual, bad_pixels, centres
+    rms = float(np.median(image.background_rms)) if image.background_rms is not None else float(np.nanstd(residual))
+    background = float(np.median(image.background)) if image.background is not None else 0.0
+    residual, bad_pixels = residual.copy(), bad_pixels.copy()
+    for index, region in enumerate(ndimage.find_objects(labels), start=1):
+        rows = slice(max(region[0].start - 3, 0), region[0].stop + 3)
+        columns = slice(max(region[1].start - 3, 0), region[1].stop + 3)
+        group = labels[rows, columns] == index
+        boundary = ndimage.binary_dilation(group, iterations=2) & ~bad_pixels[rows, columns]
+        if not np.any(boundary):
+            continue
+        boundary_values = residual[rows, columns][boundary]
+        # (90th percentile and not the median: a long bleeding trail has mostly sky around it, but the core of the star is bright)
+        if np.percentile(boundary_values, 90) < minimum_boundary_in_sigmas*rms:
+            continue
+        fill_value = max(1.05*(image.saturation_level - background), 1.5*float(np.max(boundary_values))) \
+            if np.isfinite(image.saturation_level) else 1.5*float(np.max(boundary_values))
+        residual[rows, columns][group] = fill_value
+        bad_pixels[rows, columns][group] = False
+        # A core can be connected to other saturated stars by a bleeding trail along the columns (a few pixels wide): the trails are
+        # removed by a morphological opening, and each remaining wide part is one star
+        cores, number_of_cores = ndimage.label(ndimage.binary_opening(group, structure=np.ones((5, 5), dtype=bool)))
+        if number_of_cores == 0:
+            cores, number_of_cores = group.astype(int), 1
+        widest = max(float((cores == i).sum(axis=1).max()) for i in range(1, number_of_cores + 1))
+        found_in_group = []
+        for core_index in range(1, number_of_cores + 1):
+            core = cores == core_index
+            core_width = core.sum(axis=1)
+            if core_width.max() < 0.5*widest:            # a piece of a bleeding trail, not a star
+                continue
+            # The star is the widest part of the core (the rest is the bleeding trail): its centre, and the brightness around it
+            wide_part = core & (core_width >= 0.5*core_width.max())[:, None]
+            ring = ndimage.binary_dilation(wide_part, iterations=3) & ~group & ~bad_pixels[rows, columns]
+            if np.any(ring) and np.median(residual[rows, columns][ring]) < minimum_boundary_in_sigmas*rms:
+                continue                                 # the end of a bleeding trail, away from the star
+            y_centre, x_centre = ndimage.center_of_mass(wide_part)
+            found_in_group.append((x_centre + columns.start, y_centre + rows.start, fill_value, 0.5*float(core_width.max())))
+        centres.extend(found_in_group)
+    # Small groups next to a larger core (pieces of the same saturated star) are merged into it
+    merged = []
+    for centre in sorted(centres, key=lambda c: -c[3]):
+        if all(np.hypot(centre[0] - other[0], centre[1] - other[1]) > other[3] + centre[3] + 5.0 for other in merged):
+            merged.append(centre)
+    return residual, bad_pixels, merged
+
+
 def detect_stars(image, threshold_in_sigmas=5.0, fwhm=3.0, maximum_number_of_sources=None, border=5, minimum_separation=2.5,
                  data=None, threshold_image=None):
 
@@ -221,6 +282,12 @@ def detect_stars(image, threshold_in_sigmas=5.0, fwhm=3.0, maximum_number_of_sou
     residual = image.data - image.background if data is None else data
     bad_pixels = image.bad_pixels | ~np.isfinite(residual)
     residual = np.where(bad_pixels, 0.0, residual)
+    saturated_cores = []
+    if data is None:
+        # Saturated stars have unusable (non-finite) cores: DAOStarFinder, which ignores masked pixels, finds no peak there and the star
+        # would be missing from the tables (and never flagged as saturated). Their cores are filled with a value above the saturation level,
+        # and the cores that DAOStarFinder still misses (e.g. elongated by bleeding along the columns) are added at their centres.
+        residual, bad_pixels, saturated_cores = fill_saturated_cores(image, residual, bad_pixels)
     if threshold_image is not None:
         # DAOStarFinder takes a scalar threshold: detect on the S/N image instead
         residual = residual/np.where(threshold_image > 0, threshold_image, np.inf)
@@ -233,14 +300,26 @@ def detect_stars(image, threshold_in_sigmas=5.0, fwhm=3.0, maximum_number_of_sou
         # on saturated stars and on the wings of bright stars, to 2.5 FWHM)
         finder = DAOStarFinder(threshold=threshold, fwhm=float(fwhm), exclude_border=True, min_separation=minimum_separation*float(fwhm))
         found = finder(residual, mask=bad_pixels)
-    if found is None or len(found) == 0:
+    if (found is None or len(found) == 0) and not saturated_cores:
         return QTable(names=("id", "x", "y", "peak", "flux_estimate"))
-    x_name, y_name = centroid_column_names(found)
     table = QTable()
-    table["x"] = np.asarray(found[x_name], dtype=float)
-    table["y"] = np.asarray(found[y_name], dtype=float)
-    table["peak"] = np.asarray(found["peak"], dtype=float)
-    table["flux_estimate"] = np.asarray(found["flux"], dtype=float)
+    if found is not None and len(found) > 0:
+        x_name, y_name = centroid_column_names(found)
+        table["x"] = np.asarray(found[x_name], dtype=float)
+        table["y"] = np.asarray(found[y_name], dtype=float)
+        table["peak"] = np.asarray(found["peak"], dtype=float)
+        table["flux_estimate"] = np.asarray(found["flux"], dtype=float)
+    else:
+        for name in ("x", "y", "peak", "flux_estimate"):
+            table[name] = np.zeros(0)
+    # Each saturated core is one star, at the centre of the core: detections on the core or on the inner wings of the star (closer than
+    # the half-width of the core + 2 FWHM) are replaced by the centre of the core
+    for x_core, y_core, fill_value, core_radius in saturated_cores:
+        if len(table) > 0:
+            distance = np.hypot(table["x"] - x_core, table["y"] - y_core)
+            table = table[distance > core_radius + 2.0*float(fwhm)]
+    for x_core, y_core, fill_value, core_radius in saturated_cores:
+        table.add_row({"x": x_core, "y": y_core, "peak": fill_value, "flux_estimate": np.nan})
     if threshold_image is not None:            # back to electrons
         row_index = np.clip(np.round(table["y"]).astype(int), 0, image.data.shape[0] - 1)
         column_index = np.clip(np.round(table["x"]).astype(int), 0, image.data.shape[1] - 1)
@@ -284,28 +363,61 @@ def select_isolated_stars(image, sources, isolation_radius, maximum_neighbour_ra
     return selected
 
 
-def measure_fwhm(image, sources, number_of_stars=40, stamp_size=None, isolation_radius=None):
+def measure_fwhm(image, sources, number_of_stars=40, stamp_size=None, isolation_radius=None, excluded_stars=None, extra_positions=None,
+                 return_details=False):
     """
     Median FWHM (pixels) of bright, unsaturated and isolated stars, from 2D elliptical Gaussian fits to the stars' cores (a Gaussian fit to a
     Moffat or seeing profile recovers its FWHM within a few percent). Returns (fwhm, scatter, number of stars used).
+
+    The candidate stars are numbered 1, 2, ... (by decreasing peak; stars whose stamp has pixels without data, at the edges of the image
+    or with saturated cores, are skipped), and the stars given in extra_positions ([[x, y], ...], 0-based pixels) follow them. excluded_stars is a list of these numbers (e.g. the stars that look wrong in the diagnostic plot of find_stars()): they
+    are fitted and shown, but not used. With return_details=True a fourth element is returned: a list with one dict per star (number,
+    x, y, fwhm, the stamp and the fitted parameters, whether it was used and why not).
     """
-    if len(sources) == 0:
-        return np.nan, np.nan, 0
-    first_guess = 3.0
+    excluded_stars = {int(number) for number in (excluded_stars or [])}
     stamp_size = stamp_size or 21
     half_size = stamp_size//2
     isolation_radius = isolation_radius or 2.5*stamp_size/2
-    candidates = select_isolated_stars(image, sources, isolation_radius, margin=half_size)[:number_of_stars]
-    positions = np.c_[np.asarray(sources["x"], dtype=float), np.asarray(sources["y"], dtype=float)]
-    widths = []
-    y_grid, x_grid = np.mgrid[-half_size:half_size + 1, -half_size:half_size + 1]
-    for index in candidates:
-        x_center, y_center = int(round(positions[index, 0])), int(round(positions[index, 1]))
+    positions = (np.c_[np.asarray(sources["x"], dtype=float), np.asarray(sources["y"], dtype=float)] if len(sources)
+                 else np.zeros((0, 2)))
+    background = image.background if image.background is not None else np.zeros_like(image.data)
+
+    def usable_stamp(position):
+        # The stamp must have data in all its pixels: stars at the edges of the region with data (e.g. the edges left by the alignment
+        # of the combined images) or with saturated (NaN) cores are not candidates, and the next star takes their place
+        x_center, y_center = int(round(position[0])), int(round(position[1]))
         window = (slice(y_center - half_size, y_center + half_size + 1), slice(x_center - half_size, x_center + half_size + 1))
-        stamp = image.data[window] - image.background[window]
-        if not np.all(np.isfinite(stamp)) or stamp.max() <= 0:
+        stamp = image.data[window] - background[window]
+        return bool(np.all(np.isfinite(stamp)) and stamp.max() > 0)
+
+    candidates = []
+    for index in (select_isolated_stars(image, sources, isolation_radius, margin=half_size) if len(sources) else []):
+        if len(candidates) == number_of_stars:
+            break
+        if usable_stamp(positions[index]):
+            candidates.append(("auto", positions[index]))
+    number_of_rows, number_of_columns = image.data.shape
+    for position in (extra_positions or []):
+        x_extra, y_extra = float(position[0]), float(position[1])
+        if not (half_size <= x_extra < number_of_columns - half_size - 1 and half_size <= y_extra < number_of_rows - half_size - 1):
+            warnings.warn(f"The FWHM star at ({x_extra:.1f}, {y_extra:.1f}) is closer than {half_size} pixels to the edge: ignored.")
             continue
-        x_offset, y_offset = positions[index, 0] - x_center, positions[index, 1] - y_center
+        candidates.append(("user", np.array([x_extra, y_extra])))
+    first_guess = 3.0
+    widths, details = [], []
+    y_grid, x_grid = np.mgrid[-half_size:half_size + 1, -half_size:half_size + 1]
+    for number, (origin, position) in enumerate(candidates, start=1):
+        x_center, y_center = int(round(position[0])), int(round(position[1]))
+        window = (slice(y_center - half_size, y_center + half_size + 1), slice(x_center - half_size, x_center + half_size + 1))
+        stamp = image.data[window] - background[window]
+        detail = {"number": number, "origin": origin, "x": float(position[0]), "y": float(position[1]), "fwhm": np.nan,
+                  "stamp": stamp, "parameters": None, "x_corner": x_center - half_size, "y_corner": y_center - half_size,
+                  "used": False, "reason": ""}
+        details.append(detail)
+        if not np.all(np.isfinite(stamp)) or stamp.max() <= 0:
+            detail["reason"] = "unusable pixels"
+            continue
+        x_offset, y_offset = position[0] - x_center, position[1] - y_center
 
         def residual(parameters):
             amplitude, x_mean, y_mean, sigma_major, sigma_minor, angle = parameters
@@ -319,14 +431,83 @@ def measure_fwhm(image, sources, number_of_stars=40, stamp_size=None, isolation_
             fit = least_squares(residual, [stamp.max(), x_offset, y_offset, sigma_guess, sigma_guess, 0.0],
                                 bounds=([0, -3, -3, 0.3, 0.3, -np.pi], [np.inf, 3, 3, half_size, half_size, np.pi]))
         except Exception:
+            detail["reason"] = "fit failed"
             continue
-        if fit.success:
-            widths.append(np.sqrt(abs(fit.x[3]*fit.x[4]))/GAUSSIAN_FWHM_TO_SIGMA)
+        if not fit.success:
+            detail["reason"] = "fit failed"
+            continue
+        detail["parameters"] = fit.x
+        detail["fwhm"] = float(np.sqrt(abs(fit.x[3]*fit.x[4]))/GAUSSIAN_FWHM_TO_SIGMA)
+        if number in excluded_stars:
+            detail["reason"] = "excluded by the user"
+            continue
+        detail["used"] = True
+        widths.append(detail["fwhm"])
+    unknown = sorted(excluded_stars - {detail["number"] for detail in details})
+    if unknown:
+        warnings.warn(f"excluded FWHM stars {unknown} do not exist (the stars are numbered 1 to {len(details)}).")
     if not widths:
-        return np.nan, np.nan, 0
-    widths = np.array(widths)
-    median_width = float(np.median(widths))
-    return median_width, float(1.4826*np.median(np.abs(widths - median_width))), len(widths)
+        result = (np.nan, np.nan, 0)
+    else:
+        widths = np.array(widths)
+        median_width = float(np.median(widths))
+        result = (median_width, float(1.4826*np.median(np.abs(widths - median_width))), len(widths))
+    return result + (details,) if return_details else result
+
+
+# ======================================================================================================================================
+# Interstellar extinction
+# ======================================================================================================================================
+
+# Effective wavelengths (Angstrom) of common broad bands: Johnson-Cousins (Bessell & Murphy 2012), SDSS (Fukugita et al. 1996), 2MASS
+EFFECTIVE_WAVELENGTHS = {"U": 3600.0, "B": 4380.0, "V": 5450.0, "R": 6410.0, "Rc": 6410.0, "I": 7980.0, "Ic": 7980.0,
+                         "u": 3551.0, "g": 4686.0, "r": 6166.0, "i": 7480.0, "z": 8932.0,
+                         "J": 12350.0, "H": 16620.0, "K": 21590.0, "Ks": 21590.0}
+
+
+def main_sequence_curve(main_sequence):
+    """
+    Curve given by the user for plot_color_magnitude_diagram(main_sequence=...): returns (color, absolute_magnitude, label).
+
+    main_sequence: dict {"color": array, "absolute_magnitude": array, "label": str}, with the intrinsic color of the diagram (e.g.
+    (B - V)_0) and the absolute magnitude of its vertical axis (the second band of the color, e.g. M_V).
+    """
+    if not isinstance(main_sequence, dict):
+        raise ValueError("main_sequence must be a dict {'color': array, 'absolute_magnitude': array, 'label': str} (or a list of them).")
+    missing = [key for key in ("color", "absolute_magnitude") if key not in main_sequence]
+    if missing:
+        raise ValueError(f"A main_sequence needs the keys 'color' and 'absolute_magnitude' (missing: {missing}).")
+    color = np.asarray(main_sequence["color"], dtype=float)
+    absolute_magnitude = np.asarray(main_sequence["absolute_magnitude"], dtype=float)
+    if color.shape != absolute_magnitude.shape:
+        raise ValueError("main_sequence: 'color' and 'absolute_magnitude' must have the same length.")
+    good = np.isfinite(color) & np.isfinite(absolute_magnitude)
+    return color[good], absolute_magnitude[good], main_sequence.get("label", "main sequence")
+
+
+def extinction_in_bands(bands, reddening, Rv=3.1, band_wavelengths=None):
+    """
+    Extinction A (mag) in each band for a color excess E(B-V) = reddening, with the Fitzpatrick (1999) law of R(V) = Rv (the law used by
+    easyspec for spectra). By definition A_V = Rv E(B-V) and A_B = A_V + E(B-V); the other bands use the ratio A(lambda)/A(V) of the law
+    at their effective wavelength (EFFECTIVE_WAVELENGTHS, or band_wavelengths = {band: Angstrom} for other filters).
+    """
+    import astropy.units as u
+    from dust_extinction.parameter_averages import F99
+    wavelengths = dict(EFFECTIVE_WAVELENGTHS)
+    wavelengths.update({str(band).replace("'", ""): float(value) for band, value in (band_wavelengths or {}).items()})
+    law = F99(Rv=Rv)
+    extinction = {}
+    for band in bands:
+        name = str(band).replace("'", "")
+        if name == "V":
+            extinction[band] = Rv*reddening
+        elif name == "B":
+            extinction[band] = (Rv + 1.0)*reddening
+        elif name in wavelengths:
+            extinction[band] = float(law(wavelengths[name]*u.AA))*Rv*reddening
+        else:
+            raise ValueError(f"Unknown effective wavelength of the band {band}: give it with band_wavelengths={{'{band}': <Angstrom>}}.")
+    return extinction
 
 
 # ======================================================================================================================================
@@ -380,8 +561,15 @@ def aperture_fluxes(image, positions, radius, sky_level, sky_standard_deviation,
 
 
 def quality_flags(image, positions, aperture_radius, outer_radius, peaks, neighbour_positions=None, neighbour_fluxes=None,
-                  own_fluxes=None, crowding_radius=None, signal_to_noise=None):
-    """Quality flags of each source (see FLAG_BITS)."""
+                  own_fluxes=None, crowding_radius=None, signal_to_noise=None, fwhm=None, maximum_contamination=0.01):
+    """
+    Quality flags of each source (see FLAG_BITS).
+
+    Crowding (flag 16): if 'fwhm' is given (aperture photometry), a star is flagged when the light of its neighbours that falls inside
+    its aperture (flux of each neighbour times the fraction of a Gaussian PSF of that FWHM, centred on the neighbour, inside the aperture)
+    is larger than maximum_contamination times its own flux. Without 'fwhm' (PSF photometry), any neighbour closer than crowding_radius
+    and brighter than 1% of the star flags it.
+    """
     crowding_radius = outer_radius if crowding_radius is None else crowding_radius
     flags = np.zeros(len(positions), dtype=int)
     flags[np.asarray(peaks) > image.saturation_level] |= 1
@@ -397,7 +585,22 @@ def quality_flags(image, positions, aperture_radius, outer_radius, peaks, neighb
     x, y = positions[:, 0], positions[:, 1]
     flags[(x - outer_radius < 0) | (y - outer_radius < 0) | (x + outer_radius > number_of_columns - 1)
           | (y + outer_radius > number_of_rows - 1)] |= 8
-    if neighbour_positions is not None and len(neighbour_positions) > 1:
+    if neighbour_positions is not None and len(neighbour_positions) > 1 and fwhm is not None:
+        from scipy.stats import ncx2
+        sigma = float(fwhm)/2.3548
+        tree = cKDTree(neighbour_positions)
+        search_radius = max(crowding_radius, aperture_radius + 4.0*float(fwhm))
+        for index, neighbours in enumerate(tree.query_ball_point(positions, search_radius)):
+            neighbours = [n for n in neighbours if np.hypot(*(neighbour_positions[n] - positions[index])) > 0.5]
+            if not neighbours:
+                continue
+            distances = np.hypot(*(neighbour_positions[neighbours] - positions[index]).T)
+            # fraction of a 2D Gaussian centred at distance d that falls inside a circle of radius R (non-central chi-square, 2 dof)
+            fractions = ncx2.cdf((aperture_radius/sigma)**2, 2, (distances/sigma)**2)
+            contamination = np.sum(np.clip(np.asarray(neighbour_fluxes)[neighbours], 0, None)*fractions)
+            if contamination > maximum_contamination*max(own_fluxes[index], 1e-30):
+                flags[index] |= 16
+    elif neighbour_positions is not None and len(neighbour_positions) > 1:
         tree = cKDTree(neighbour_positions)
         for index, neighbours in enumerate(tree.query_ball_point(positions, crowding_radius)):
             for neighbour in neighbours:
@@ -497,6 +700,56 @@ def isolation_mask(positions, own_fluxes, neighbour_positions, neighbour_fluxes,
     return isolated
 
 
+def moffat_fraction_inside_circle(distances, circle_radius, fwhm, beta=2.5, number_of_radii=160, number_of_angles=180):
+    """
+    Fraction of the light of a Moffat PSF (FWHM, beta) centred at each distance (pixels) that falls inside a circle of radius
+    circle_radius. Computed numerically on a polar grid over the circle. beta = 2.5 has wider wings than most seeing profiles (beta ~ 3-4)
+    and than a Gaussian, so the light of the neighbours is not underestimated.
+    """
+    distances = np.atleast_1d(np.asarray(distances, dtype=float))
+    alpha = fwhm/(2*np.sqrt(2**(1/beta) - 1))
+    radii = (np.arange(number_of_radii) + 0.5)*circle_radius/number_of_radii
+    angles = (np.arange(number_of_angles) + 0.5)*2*np.pi/number_of_angles
+    area_elements = radii*(circle_radius/number_of_radii)*(2*np.pi/number_of_angles)
+    cosines = np.cos(angles)
+    fractions = np.empty(len(distances))
+    for index, distance in enumerate(distances):
+        squared = radii[:, None]**2 + distance**2 - 2*radii[:, None]*distance*cosines[None, :]
+        intensity = (beta - 1)/(np.pi*alpha**2)*(1 + np.clip(squared, 0, None)/alpha**2)**(-beta)
+        fractions[index] = np.sum(intensity*area_elements[:, None])
+    return np.clip(fractions, 0, 1)
+
+
+def isolation_mask_by_contamination(positions, own_fluxes, neighbour_positions, neighbour_fluxes, circle_radius, fwhm,
+                                    maximum_contamination=1e-3, beta=2.5):
+    """
+    True for the sources whose circle of radius circle_radius (e.g. the large aperture of the aperture correction) receives from the
+    other detected sources less than maximum_contamination times their own flux. The light of each neighbour inside the circle is its flux
+    times the fraction of a Moffat PSF (FWHM, beta) centred on the neighbour that falls inside the circle. own_fluxes and neighbour_fluxes
+    must be in the same units (e.g. sums in the same small aperture: the conversion to total flux cancels in the ratio).
+    """
+    isolated = np.ones(len(positions), dtype=bool)
+    if neighbour_positions is None or len(neighbour_positions) < 2:
+        return isolated
+    neighbour_positions = np.asarray(neighbour_positions, dtype=float)
+    neighbour_fluxes = np.clip(np.nan_to_num(np.asarray(neighbour_fluxes, dtype=float)), 0, None)
+    # Beyond circle_radius + 8 FWHM a beta = 2.5 Moffat puts < 1e-4 of its light in the circle: farther neighbours are ignored
+    search_radius = circle_radius + 8.0*fwhm
+    table_distances = np.linspace(0, search_radius, 241)
+    table_fractions = moffat_fraction_inside_circle(table_distances, circle_radius, fwhm, beta)
+    tree = cKDTree(neighbour_positions)
+    for index, neighbours in enumerate(tree.query_ball_point(np.asarray(positions, dtype=float), search_radius)):
+        neighbours = np.asarray(neighbours, dtype=int)
+        distances = np.hypot(*(neighbour_positions[neighbours] - np.asarray(positions[index], dtype=float)).T)
+        others = distances > 0.5
+        if not np.any(others):
+            continue
+        contamination = np.sum(neighbour_fluxes[neighbours[others]]*np.interp(distances[others], table_distances, table_fractions))
+        if contamination > maximum_contamination*max(float(own_fluxes[index]), 1e-30):
+            isolated[index] = False
+    return isolated
+
+
 def robust_ratio_correction(ratio, small_flux, small_flux_error, large_flux_error, usable, maximum_number_of_stars=20):
     """
     Sigma-clipped median of 'ratio' (large over small flux) for the brightest usable stars, its uncertainty, the number of stars and the
@@ -518,19 +771,22 @@ def robust_ratio_correction(ratio, small_flux, small_flux_error, large_flux_erro
 
 def aperture_correction(image, positions, small_aperture_flux, small_aperture_error, flags, large_radius, sky_level,
                         sky_standard_deviation, number_of_sky_pixels, neighbour_positions=None, neighbour_fluxes=None, own_fluxes=None,
-                        minimum_signal_to_noise=100.0, maximum_number_of_stars=20):
+                        minimum_signal_to_noise=100.0, maximum_number_of_stars=20, maximum_contamination=5e-3):
     """
     Aperture correction: sigma-clipped median ratio between the flux in a large aperture (large_radius, ~total) and in the photometry
-    aperture, for the (up to maximum_number_of_stars) brightest unflagged and isolated stars. A star is isolated if no other detected
-    source closer than large_radius + 2 FWHM is brighter than 0.1% of it (a neighbour with 1% of the flux inside the large aperture would
-    already bias the correction by 1%). Faint undetected neighbours add a fixed amount of light to the large aperture, which biases the
-    ratio of fainter stars upwards: only the brightest stars are used.
+    aperture, for the (up to maximum_number_of_stars) brightest unflagged and isolated stars. A star is isolated if the light of the other
+    detected sources that falls inside its large aperture (flux of each neighbour times the fraction of a Moffat PSF with beta = 2.5 and
+    the FWHM of the image, centred on the neighbour, inside the aperture) is less than maximum_contamination (default 0.5%) of its own
+    flux, since this light biases its ratio by the same amount (0.005 mag, below the usual uncertainty of the correction; in the crowded
+    field of NGC 4755 the correction changes by < 0.001 between 0.1% and 1%). Faint undetected neighbours add a fixed amount of light to
+    the large aperture, which biases the ratio of fainter stars upwards: only the brightest stars are used.
     Returns (correction, uncertainty of the median, number of stars, relative star-to-star scatter of the ratios).
     """
     fwhm = image.fwhm or 3.0
     own_fluxes = small_aperture_flux if own_fluxes is None else own_fluxes
     unflagged = (flags == 0)
-    isolated = isolation_mask(positions, own_fluxes, neighbour_positions, neighbour_fluxes, large_radius + 2*fwhm, 1e-3)
+    isolated = isolation_mask_by_contamination(positions, own_fluxes, neighbour_positions, neighbour_fluxes, large_radius, fwhm,
+                                               maximum_contamination=maximum_contamination)
     large_aperture_flux, large_aperture_error, _ = aperture_fluxes(image, positions, large_radius, sky_level, sky_standard_deviation,
                                                                    number_of_sky_pixels)
     with np.errstate(divide="ignore", invalid="ignore"):

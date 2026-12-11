@@ -17,7 +17,7 @@ A raw 2D spectrum with the dispersion axis aligned horizontally and affected by 
   :width: 700
   
   
-In the ``easyspec`` `cleaning tutorial <https://github.com/ranieremenezes/easyspec/blob/main/tutorial/Image_cleaning_easyspec.ipynb>`_, we show how to clean a raw astronomical image. For the detaild documentation on the ``cleaning()`` class, we refer the reader to the `specitic cleaning documentation <https://easyspec.readthedocs.io/en/latest/easyspec.cleaning.html>`_.
+In the ``easyspec`` `cleaning tutorial <https://github.com/ranieremenezes/easyspec/blob/main/tutorial/Image_cleaning_easyspec.ipynb>`_, we show how to clean a raw astronomical image. For the detailed documentation on the ``cleaning()`` class, we refer the reader to the `specific cleaning documentation <https://easyspec.readthedocs.io/en/latest/easyspec.cleaning.html>`_.
 
 
 .. note::

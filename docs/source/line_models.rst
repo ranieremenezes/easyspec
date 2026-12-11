@@ -93,12 +93,12 @@ We start with the classical skewed Gaussian profile, defined by:
 
 **However**, we rewrite this classical form of the skewed Gaussian in terms of :math:`\lambda_{\mathrm{peak}}`, i.e., the position of the line peak in the wavelength axis. We do that by solving for the relationship between the symmetrical-Gaussian line center :math:`\lambda_0` and the actual peak position :math:`\lambda_{\mathrm{peak}}`.
 
-The transformation is achieved through numerical root-finding. For a given skewness parameter :math:`s = \alpha/\sqrt{2}` and dimensionless variable :math:`x = (\lambda_0-\lambda)/\sigma`, we solve the equation:
+The transformation is achieved through numerical root-finding. For a given skewness parameter :math:`s = \alpha/\sqrt{2}` and dimensionless variable :math:`x = (\lambda-\lambda_0)/\sigma`, the line peak occurs at :math:`dF_{\lambda}/dx = 0`. Since :math:`dF_{\lambda}/dx` is proportional to the left-hand side below (the common factor :math:`A\,e^{-x^2/2}` is always positive), we solve the equation:
 
 .. math::
    :class: big-equation
    
-   \frac{dF_{\lambda}}{dx} = -x [1 + \mathrm{erf}(s x)] + \frac{2s}{\sqrt{\pi}} e^{-s^2 x^2} = 0
+   -x [1 + \mathrm{erf}(s x)] + \frac{2s}{\sqrt{\pi}} e^{-s^2 x^2} = 0
 
 using Brent's method. The solution :math:`x_{\mathrm{peak}}` gives us the offset between :math:`\lambda_0` and :math:`\lambda_{\mathrm{peak}}` through:
 
